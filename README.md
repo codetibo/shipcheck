@@ -308,6 +308,11 @@ Every release is an annotated semantic-version tag with notes taken from
 [`CHANGELOG.md`](CHANGELOG.md), which lists what changed in the CLI, the action
 and the dashboard together.
 
+Cutting one is the **release** workflow: it runs the tests, moves the
+`Unreleased` notes into a dated section, bumps `package.json`, tags `vX.Y.Z` and
+publishes the GitHub release. Publishing to the Marketplace is still the manual
+checkbox described above.
+
 ## CLI reference
 
 ```
@@ -362,6 +367,10 @@ npm run build
 npm test              # fixture repo + proofs + OSV mock + dashboard API
 node dist/src/cli.js scan tests/fixtures/vulnerable-app --offline
 ```
+
+`dist/` is committed, so the published action runs it as-is instead of building
+on every job. Run `npm run build` and commit the output with any source change;
+the CI gate fails when the committed build is stale.
 
 Layout:
 

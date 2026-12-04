@@ -1,0 +1,275 @@
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+import { loadConfig, saveConfig } from '../config.js';
+import { runScan } from '../scan/index.js';
+import { getProject, getScan, listProjects, recordScan, dashboardSummary, } from '../store/db.js';
+import { pathExists } from '../util.js';
+const CONTENT_TYPES = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.woff2': 'font/woff2',
+    '.ico': 'image/x-icon',
+};
+function webRoot(options) {
+    if (options.webDir)
+        return options.webDir;
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    // dist/src/server -> dist/web ; src/server -> web
+    return path.resolve(here, '../../web');
+}
+function sendJson(res, status, body) {
+    const payload = JSON.stringify(body);
+    res.writeHead(status, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-length': Buffer.byteLength(payload),
+    });
+    res.end(payload);
+}
+function sendError(res, status, message) {
+    sendJson(res, status, { error: message });
+}
+async function readBody(req) {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        size += buffer.length;
+        if (size > 1_000_000)
+            throw new Error('request body too large');
+        chunks.push(buffer);
+    }
+    if (size === 0)
+        return {};
+    try {
+        return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    }
+    catch {
+        throw new Error('invalid JSON body');
+    }
+}
+async function scanProject(root) {
+    return runScan({
+        root,
+        offline: Boolean(process.env.SHIPCHECK_OFFLINE),
+        updateBaseline: false,
+        ignoreBaseline: false,
+        log: () => { },
+    });
+}
+async function serveStatic(root, pathname, res) {
+    const relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
+    const filePath = path.resolve(root, relative);
+    if (!filePath.startsWith(path.resolve(root) + path.sep) && filePath !== path.resolve(root, 'index.html')) {
+        sendError(res, 403, 'forbidden');
+        return true;
+    }
+    if (!(await pathExists(filePath)))
+        return false;
+    const stat = await fs.stat(filePath).catch(() => null);
+    if (!stat || !stat.isFile())
+        return false;
+    const data = await fs.readFile(filePath);
+    res.writeHead(200, {
+        'content-type': CONTENT_TYPES[path.extname(filePath)] ?? 'application/octet-stream',
+        'cache-control': relative === 'index.html' ? 'no-store' : 'public, max-age=300',
+        'content-length': data.length,
+    });
+    res.end(data);
+    return true;
+}
+function findingFrom(scan, findingId) {
+    return scan.findings.find((finding) => finding.id === findingId) ?? null;
+}
+export async function startServer(options) {
+    const root = webRoot(options);
+    const assets = await pathExists(path.join(root, 'index.html'));
+    if (!assets) {
+        throw new Error(`dashboard assets missing at ${root} (run npm run build)`);
+    }
+    const handler = async (req, res) => {
+        const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+        const pathname = url.pathname;
+        const method = req.method ?? 'GET';
+        try {
+            if (!pathname.startsWith('/api/')) {
+                if (method !== 'GET' && method !== 'HEAD') {
+                    sendError(res, 405, 'method not allowed');
+                    return;
+                }
+                if (await serveStatic(root, pathname, res))
+                    return;
+                if (await serveStatic(root, '/index.html', res))
+                    return;
+                sendError(res, 404, 'not found');
+                return;
+            }
+            if (pathname === '/api/health' && method === 'GET') {
+                sendJson(res, 200, { ok: true, version: 1 });
+                return;
+            }
+            if (pathname === '/api/summary' && method === 'GET') {
+                sendJson(res, 200, dashboardSummary(options.store));
+                return;
+            }
+            if (pathname === '/api/projects' && method === 'GET') {
+                sendJson(res, 200, { projects: listProjects(options.store) });
+                return;
+            }
+            if (pathname === '/api/projects' && method === 'POST') {
+                const body = (await readBody(req));
+                if (!body.path || typeof body.path !== 'string') {
+                    sendError(res, 400, 'path is required');
+                    return;
+                }
+                const projectRoot = path.resolve(body.path);
+                const stat = await fs.stat(projectRoot).catch(() => null);
+                if (!stat?.isDirectory()) {
+                    sendError(res, 400, `not a directory: ${projectRoot}`);
+                    return;
+                }
+                const scan = await scanProject(projectRoot);
+                recordScan(options.store, scan);
+                sendJson(res, 201, { project: listProjects(options.store).find((p) => p.path === projectRoot), scan });
+                return;
+            }
+            const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(pathname);
+            if (projectMatch && method === 'GET') {
+                const detail = getProject(options.store, projectMatch[1]);
+                if (!detail) {
+                    sendError(res, 404, 'project not found');
+                    return;
+                }
+                sendJson(res, 200, detail);
+                return;
+            }
+            const rescanMatch = /^\/api\/projects\/([^/]+)\/scan$/.exec(pathname);
+            if (rescanMatch && method === 'POST') {
+                const project = listProjects(options.store).find((p) => p.id === rescanMatch[1]);
+                if (!project) {
+                    sendError(res, 404, 'project not found');
+                    return;
+                }
+                const scan = await scanProject(project.path);
+                recordScan(options.store, scan);
+                sendJson(res, 200, getProject(options.store, project.id));
+                return;
+            }
+            const scanMatch = /^\/api\/scans\/([^/]+)$/.exec(pathname);
+            if (scanMatch && method === 'GET') {
+                const scan = getScan(options.store, scanMatch[1]);
+                if (!scan) {
+                    sendError(res, 404, 'scan not found');
+                    return;
+                }
+                sendJson(res, 200, scan);
+                return;
+            }
+            const ignoreMatch = /^\/api\/scans\/([^/]+)\/findings\/([^/]+)\/ignore$/.exec(pathname);
+            if (ignoreMatch && method === 'POST') {
+                const scan = getScan(options.store, ignoreMatch[1]);
+                if (!scan) {
+                    sendError(res, 404, 'scan not found');
+                    return;
+                }
+                const finding = findingFrom(scan, ignoreMatch[2]);
+                if (!finding) {
+                    sendError(res, 404, 'finding not found');
+                    return;
+                }
+                const body = (await readBody(req));
+                const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+                if (reason.length < 4) {
+                    sendError(res, 400, 'a written reason of at least 4 characters is required');
+                    return;
+                }
+                const config = await loadConfig(scan.project.path);
+                const days = typeof body.days === 'number' && body.days > 0 ? Math.min(3650, body.days) : undefined;
+                const expires = days ? new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10) : undefined;
+                config.policy.ignore.push({
+                    rules: [finding.ruleId],
+                    paths: finding.file ? [finding.file] : undefined,
+                    reason,
+                    author: 'dashboard',
+                    expires,
+                });
+                await saveConfig(scan.project.path, config);
+                const rescan = await scanProject(scan.project.path);
+                recordScan(options.store, rescan);
+                sendJson(res, 200, { ok: true, project: getProject(options.store, listProjects(options.store).find((p) => p.path === scan.project.path)?.id ?? '') });
+                return;
+            }
+            const unignoreMatch = /^\/api\/scans\/([^/]+)\/findings\/([^/]+)\/ignore$/.exec(pathname);
+            if (unignoreMatch && method === 'DELETE') {
+                const scan = getScan(options.store, unignoreMatch[1]);
+                if (!scan) {
+                    sendError(res, 404, 'scan not found');
+                    return;
+                }
+                const finding = findingFrom(scan, unignoreMatch[2]);
+                if (!finding) {
+                    sendError(res, 404, 'finding not found');
+                    return;
+                }
+                const config = await loadConfig(scan.project.path);
+                const index = finding.ignored?.ruleIndex;
+                let removed = false;
+                if (typeof index === 'number' && config.policy.ignore[index]) {
+                    config.policy.ignore.splice(index, 1);
+                    removed = true;
+                }
+                if (!removed) {
+                    // The client may be looking at an older scan; find the rule that
+                    // actually accepts this finding in the current config.
+                    const matchIndex = config.policy.ignore.findIndex((rule) => {
+                        const rules = rule.rules ?? [];
+                        if (!rules.includes(finding.ruleId))
+                            return false;
+                        if (!finding.file)
+                            return true;
+                        return !rule.paths?.length || rule.paths.includes(finding.file);
+                    });
+                    if (matchIndex >= 0) {
+                        config.policy.ignore.splice(matchIndex, 1);
+                        removed = true;
+                    }
+                }
+                if (removed) {
+                    await saveConfig(scan.project.path, config);
+                }
+                const rescan = await scanProject(scan.project.path);
+                recordScan(options.store, rescan);
+                sendJson(res, 200, { ok: true, project: getProject(options.store, listProjects(options.store).find((p) => p.path === scan.project.path)?.id ?? '') });
+                return;
+            }
+            sendError(res, 404, 'unknown endpoint');
+        }
+        catch (error) {
+            sendError(res, 500, error instanceof Error ? error.message : String(error));
+        }
+    };
+    const server = http.createServer((req, res) => {
+        void handler(req, res);
+    });
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(options.port, options.host, () => resolve());
+    });
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : options.port;
+    const displayHost = options.host === '0.0.0.0' ? 'localhost' : options.host;
+    return {
+        server,
+        url: `http://${displayHost}:${port}`,
+        close: () => new Promise((resolve, reject) => {
+            server.close((error) => (error ? reject(error) : resolve()));
+        }),
+    };
+}

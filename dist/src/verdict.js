@@ -1,0 +1,148 @@
+import { evaluateIgnore } from './config.js';
+import { severityRank, sortBySeverity } from './util.js';
+const SEVERITY_WEIGHT = {
+    critical: 25,
+    high: 10,
+    medium: 3,
+    low: 1,
+    info: 0,
+};
+/** Findings that still need proof but are flagged by a human can block too. */
+export function isBlocking(finding, config) {
+    if (finding.ignored)
+        return false;
+    if (finding.baseline)
+        return false;
+    if (!config.policy.blockOn.includes(finding.severity))
+        return false;
+    if (finding.status === 'proven' || finding.status === 'confirmed')
+        return true;
+    if (finding.status === 'suspected')
+        return config.policy.suspectedBlocks;
+    return false;
+}
+export function applyPolicy(raw, config, baseline, baselineEnabled) {
+    for (const finding of raw) {
+        const ignore = evaluateIgnore(config.policy, finding);
+        if (ignore.ignored) {
+            finding.ignored = {
+                reason: config.policy.ignore[ignore.ruleIndex].reason,
+                expires: config.policy.ignore[ignore.ruleIndex].expires,
+                ruleIndex: ignore.ruleIndex,
+            };
+        }
+        else {
+            finding.ignored = null;
+        }
+        finding.baseline = Boolean(baselineEnabled && baseline && baseline.has(finding.id));
+        finding.blocking = isBlocking(finding, config);
+    }
+    return sortBySeverity(raw);
+}
+export function computeVerdict(input) {
+    const { findings, config, scanners } = input;
+    const visible = findings.filter((f) => severityRank[f.severity] <= severityRank[config.policy.minSeverity]);
+    const counts = {
+        critical: 0,
+        high: 0,
+        medium: 0,
+        low: 0,
+        info: 0,
+        total: visible.length,
+        proven: 0,
+    };
+    for (const finding of visible) {
+        counts[finding.severity]++;
+        if (finding.status === 'proven')
+            counts.proven++;
+    }
+    const blocking = visible.filter((f) => f.blocking);
+    const groups = new Map();
+    for (const finding of blocking) {
+        const list = groups.get(finding.ruleId) ?? [];
+        list.push(finding);
+        groups.set(finding.ruleId, list);
+    }
+    const reasons = [...groups.entries()]
+        .map(([ruleId, group]) => {
+        const first = group[0];
+        const status = group.some((f) => f.status === 'proven')
+            ? 'proven'
+            : group.some((f) => f.status === 'confirmed')
+                ? 'confirmed'
+                : 'suspected';
+        return {
+            ruleId,
+            title: first.title,
+            severity: group.reduce((worst, f) => (severityRank[f.severity] < severityRank[worst] ? f.severity : worst), first.severity),
+            category: first.category,
+            count: group.length,
+            status,
+            why: first.why,
+            fix: first.fix,
+            findingIds: group.map((f) => f.id),
+            locations: group
+                .map((f) => f.file
+                ? `${f.file}${f.line ? `:${f.line}` : ''}`
+                : f.dependency
+                    ? `${f.dependency.name}@${f.dependency.version}`
+                    : 'repository')
+                .slice(0, 12),
+        };
+    })
+        .sort((a, b) => severityRank[a.severity] - severityRank[b.severity] || b.count - a.count);
+    const failedScanners = scanners.filter((s) => s.status === 'error');
+    for (const scanner of failedScanners) {
+        reasons.push({
+            ruleId: `scan/${scanner.name}`,
+            title: `${scanner.name} scan did not complete`,
+            severity: 'high',
+            category: 'config',
+            count: 1,
+            status: 'confirmed',
+            why: 'A scan that could not run cannot certify the repository. Unaudited surfaces must be reported, not assumed clean.',
+            fix: scanner.name === 'sca'
+                ? 'Re-run with network access (or point `scan.osvApiUrl` at a mirror), or run with `--offline` to explicitly accept that dependencies were not audited.'
+                : `Resolve the error and re-run: ${scanner.detail ?? 'see scan output'}`,
+            findingIds: [],
+            locations: [],
+        });
+    }
+    const provenWeight = visible.reduce((total, f) => {
+        if (f.ignored || f.baseline)
+            return total;
+        const factor = f.status === 'proven' ? 1 : f.status === 'confirmed' ? 0.7 : f.status === 'suspected' ? 0.3 : 0;
+        return total + SEVERITY_WEIGHT[f.severity] * factor;
+    }, 0);
+    const score = Math.max(0, Math.min(100, Math.round(100 - provenWeight)));
+    const ignoredCount = findings.filter((f) => f.ignored).length;
+    const baselineCount = findings.filter((f) => f.baseline && !f.ignored).length;
+    const status = blocking.length === 0 && failedScanners.length === 0 ? 'SHIP' : 'NOT YET';
+    const headline = status === 'SHIP'
+        ? ignoredCount + baselineCount > 0
+            ? `SHIP — no blocking security findings (${baselineCount} baselined, ${ignoredCount} ignored)`
+            : 'SHIP — no blocking security findings'
+        : `NOT YET — ${blocking.length} blocking finding${blocking.length === 1 ? '' : 's'}${failedScanners.length ? `, ${failedScanners.length} scanner error${failedScanners.length === 1 ? '' : 's'}` : ''}`;
+    return {
+        status,
+        score,
+        blockingCount: blocking.length,
+        counts,
+        reasons,
+        policy: {
+            blockOn: config.policy.blockOn,
+            suspectedBlocks: config.policy.suspectedBlocks,
+            ignoreCount: ignoredCount,
+            expiredIgnores: config.policy.ignore.filter((rule) => {
+                const expiry = rule.expires ? new Date(rule.expires) : null;
+                return expiry !== null && !Number.isNaN(expiry.getTime()) && expiry < new Date();
+            }).length,
+            baselineCount,
+        },
+        headline,
+    };
+}
+export function scanSummary(result) {
+    const { verdict } = result;
+    return `${verdict.status} (${verdict.counts.total} findings, ${verdict.blockingCount} blocking, score ${verdict.score})`;
+}

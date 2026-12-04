@@ -1,5 +1,7 @@
 node_modules/
-dist/
+# dist/ is committed: the published action runs it as-is, without a build step
+# (dist/tests is emitted by `npm test`, not by `npm run build`)
+dist/tests/
 .shipcheck/*
 !.shipcheck/baseline.json
 *.log

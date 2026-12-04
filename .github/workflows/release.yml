@@ -1,0 +1,68 @@
+name: release
+
+# Cuts a release from the changelog: tests, moves the Unreleased notes into a
+# dated section, bumps package.json, tags vX.Y.Z and publishes the GitHub
+# release. Publishing to the GitHub Marketplace is deliberately not attempted
+# here: it needs the release to be edited in the browser and confirmed with 2FA.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release: x.y.z, or patch / minor / major"
+        required: true
+        default: "minor"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: tag and publish
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags and history, so the script can refuse an existing one
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Test
+        run: npm test
+
+      - name: Prepare the release
+        id: prepare
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node scripts/release.mjs "$VERSION" --notes-file "${RUNNER_TEMP}/notes.md"
+
+      - name: Commit, tag and push
+        shell: bash
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          git config user.name "shipcheck release"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md package.json dist
+          git commit -m "Release v${VERSION}"
+          git tag -a "v${VERSION}" -m "shipcheck ${VERSION}"
+          git push origin HEAD:main --follow-tags
+
+      - name: Publish the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          gh release create "v${VERSION}" \
+            --title "v${VERSION}" \
+            --notes-file "${RUNNER_TEMP}/notes.md" \
+            --verify-tag

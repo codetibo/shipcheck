@@ -9,6 +9,17 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 
 ## [Unreleased]
 
+### Added
+
+- **Release workflow** — the `release` workflow runs the tests, moves these notes
+  into a dated section, bumps `package.json`, tags `vX.Y.Z` and publishes the
+  GitHub release. Marketplace publication stays a manual checkbox.
+
+### Changed
+
+- The built `dist/` is committed, so the published action starts scanning
+  immediately instead of running `npm ci` and `npm run build` on every job.
+
 ## [0.1.0] — 2026-12-04
 
 First public release.
