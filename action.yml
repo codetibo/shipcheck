@@ -1,8 +1,7 @@
 name: shipcheck
 description: >-
-  Scan the repository for leaked secrets, unsafe code and vulnerable
-  dependencies, post the SHIP / NOT YET verdict on the pull request, and gate
-  the job.
+  Scan for leaked secrets, unsafe code and vulnerable dependencies, then gate
+  the PR on a proven SHIP / NOT YET verdict.
 author: shipcheck contributors
 branding:
   icon: shield

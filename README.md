@@ -275,7 +275,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # history scanning needs the commits, not just HEAD
-      - uses: your-org/shipcheck@v1
+      - uses: codetibo/shipcheck@v0.1.0
         with:
           comment: true
           fail-on-verdict: true
@@ -300,6 +300,13 @@ A fork PR runs with a read-only token; the action then logs a warning and skips
 the comment instead of failing the build. History scanning only sees the refs
 that were fetched: keep `fetch-depth: 0` on checkout for it to catch removed
 credentials.
+
+### Releases
+
+Pin a tag (`@v0.1.0`) rather than a branch, so a scan cannot change under you.
+Every release is an annotated semantic-version tag with notes taken from
+[`CHANGELOG.md`](CHANGELOG.md), which lists what changed in the CLI, the action
+and the dashboard together.
 
 ## CLI reference
 
