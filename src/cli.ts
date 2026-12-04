@@ -292,20 +292,23 @@ async function reportCommand(root: string, flags: Record<string, string | boolea
     ? path.resolve(process.cwd(), flags.against)
     : path.join(root, 'SECURITY.md');
   const committed = await fs.readFile(against, 'utf8').catch(() => null);
+  // Name the report rather than the file that was read: in CI `--against` points
+  // at a copy of the committed report under the runner's temp directory.
+  const label = 'SECURITY.md';
   if (committed === null) {
-    console.log(color.gray(`${displayPath(against)} is not committed; nothing to compare.`));
+    console.log(color.gray(`${label} is not committed; nothing to compare.`));
     return 0;
   }
 
   const drift = securityReportDrift(committed, result);
   if (drift.differences === 0) {
-    console.log(color.green('✓') + ` ${displayPath(against)} matches the latest scan`);
+    console.log(color.green('✓') + ` ${label} matches the latest scan`);
     return 0;
   }
 
   console.log(
     color.red('✗') +
-      ` ${displayPath(against)} is stale — ${plural(drift.differences, 'line')} differ${drift.differences === 1 ? 's' : ''} from a fresh render`,
+      ` ${label} is stale — ${plural(drift.differences, 'line')} differ${drift.differences === 1 ? 's' : ''} from a fresh render`,
   );
   for (const detail of drift.details) console.log(`  ${color.gray(detail.replace(/\n/g, '\n  '))}`);
   if (drift.differences > drift.details.length) {
@@ -313,7 +316,7 @@ async function reportCommand(root: string, flags: Record<string, string | boolea
   }
   console.log('');
   console.log(`  Refresh and commit it:`);
-  console.log(color.gray(`    npx shipcheck scan && git add ${displayPath(against)}`));
+  console.log(color.gray(`    npx shipcheck scan && git add ${label}`));
   return 1;
 }
 
