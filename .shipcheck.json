@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "project": "shipcheck",
+  "scan": {
+    "ignore": ["tests/fixtures/**", "repos/**"]
+  },
+  "policy": {
+    "blockOn": ["critical", "high"],
+    "suspectedBlocks": false,
+    "minSeverity": "low",
+    "ignore": []
+  }
+}

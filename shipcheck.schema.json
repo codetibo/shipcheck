@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/shipcheck/shipcheck/main/shipcheck.schema.json",
+  "title": "shipcheck configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "const": 1 },
+    "project": {
+      "type": "string",
+      "description": "Display name in the dashboard and reports. Defaults to package.json name."
+    },
+    "scan": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ignore": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Glob patterns to skip while scanning."
+        },
+        "secrets": { "type": "boolean", "default": true },
+        "sast": { "type": "boolean", "default": true },
+        "sca": { "type": "boolean", "default": true },
+        "iac": { "type": "boolean", "default": true },
+        "maxFileSizeKb": { "type": "number", "minimum": 1, "default": 512 },
+        "maxFiles": { "type": "number", "minimum": 1, "default": 20000 },
+        "secretFiles": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Extra glob patterns that should always be scanned for credentials."
+        },
+        "gitHistory": {
+          "type": "boolean",
+          "default": true,
+          "description": "Scan committed git history for credentials that were later removed."
+        },
+        "osvApiUrl": {
+          "type": "string",
+          "format": "uri",
+          "default": "https://api.osv.dev",
+          "description": "OSV API base URL. Override for an air-gapped mirror."
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "blockOn": {
+          "type": "array",
+          "items": { "enum": ["critical", "high", "medium", "low", "info"] },
+          "default": ["critical", "high"],
+          "description": "Severities that turn the verdict into NOT YET."
+        },
+        "suspectedBlocks": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether heuristic-only findings can block. Off by default so guesses never block a release."
+        },
+        "minSeverity": {
+          "enum": ["critical", "high", "medium", "low", "info"],
+          "default": "low",
+          "description": "Hide findings below this severity from reports."
+        },
+        "ignore": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reason"],
+            "properties": {
+              "rules": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Rule ids, exact or glob (e.g. sast/sql-injection or sa/sa-*)."
+              },
+              "paths": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Glob paths the ignore applies to. Required when rules is omitted."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 4,
+                "description": "Why this risk is accepted. Required so accepts are reviewable."
+              },
+              "author": { "type": "string" },
+              "expires": {
+                "type": "string",
+                "description": "YYYY-MM-DD. Ignored through the end of that day, then the finding returns."
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

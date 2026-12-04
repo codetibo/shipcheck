@@ -1,0 +1,9 @@
+node_modules
+dist
+.git
+.shipcheck
+tests/fixtures/**/node_modules
+*.log
+.env
+.env.*
+coverage

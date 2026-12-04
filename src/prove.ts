@@ -1,0 +1,292 @@
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import ts from 'typescript';
+import type { Finding, ProofCandidate, ProofKind } from './types.js';
+import { ensureDir, truncate, writeFile } from './util.js';
+
+/**
+ * Turning findings into proofs.
+ *
+ * For a SAST sink we generate a `node:test` file that evaluates the exact sink
+ * argument in a `node:vm` sandbox, with the attacker-controlled identifier
+ * bound to a payload. The test passes only if the payload shows up in the sink
+ * argument unescaped. Nothing from the project is imported, the harness lives
+ * under `.shipcheck/proofs/`, and it runs in CI with a 250 ms timeout.
+ *
+ * The proof demonstrates the dataflow (payload reaches the dangerous argument).
+ * It is not a live exploit against a running application.
+ */
+
+const PAYLOADS: Record<ProofKind, { payload: string; expect: string; summary: string }> = {
+  sql: {
+    payload: "' OR 1=1 -- ",
+    expect: "' OR 1=1",
+    summary: 'SQL payload reaches the query string',
+  },
+  command: {
+    payload: '; touch /tmp/shipcheck-poc #',
+    expect: '; touch /tmp/shipcheck-poc',
+    summary: 'Shell metacharacters reach the command string',
+  },
+  html: {
+    payload: '<img src=x onerror="alert(1)">',
+    expect: '<img src=x',
+    summary: 'HTML payload reaches the DOM sink',
+  },
+  path: {
+    payload: '../../../../etc/passwd',
+    expect: 'etc/passwd',
+    summary: 'Traversal payload escapes the base directory',
+  },
+  redirect: {
+    payload: 'https://evil.example/login',
+    expect: 'evil.example',
+    summary: 'Attacker origin reaches the redirect target',
+  },
+  ssrf: {
+    payload: 'http://169.254.169.254/latest/meta-data/',
+    expect: '169.254.169.254',
+    summary: 'Metadata endpoint reaches the outbound request',
+  },
+  regex: {
+    payload: '.*',
+    expect: '.*',
+    summary: 'Attacker pattern reaches the regex source',
+  },
+};
+
+const GLOBALS = new Set([
+  'undefined', 'null', 'true', 'false', 'this', 'new', 'typeof', 'instanceof',
+  'await', 'async', 'function', 'return', 'void', 'delete', 'in', 'of', 'for',
+  'if', 'else', 'while', 'switch', 'catch', 'try', 'throw', 'class', 'const',
+  'let', 'var', 'import', 'export', 'from', 'default', 'extends', 'yield',
+  'Math', 'JSON', 'Number', 'String', 'Boolean', 'Object', 'Array', 'Promise',
+  'URL', 'Buffer', 'Symbol', 'RegExp', 'Date', 'Map', 'Set', 'parseInt',
+  'parseFloat', 'isNaN', 'encodeURIComponent', 'decodeURIComponent',
+]);
+
+const REAL_GLOBALS = new Set([
+  'Math', 'JSON', 'Number', 'String', 'Boolean', 'Object', 'Array', 'Promise',
+  'URL', 'Buffer', 'Symbol', 'RegExp', 'Date', 'Map', 'Set', 'parseInt',
+  'parseFloat', 'isNaN', 'encodeURIComponent', 'decodeURIComponent',
+]);
+
+const MAX_PROOFS = 80;
+
+function transpile(source: string): string | null {
+  try {
+    const out = ts.transpileModule(source, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        isolatedModules: true,
+      },
+      reportDiagnostics: true,
+    });
+    const errors = (out.diagnostics ?? []).filter((d) => d.category === ts.DiagnosticCategory.Error);
+    if (errors.length > 0) return null;
+    return out.outputText;
+  } catch {
+    return null;
+  }
+}
+
+function transpileExpression(expression: string): string | null {
+  const statement = transpile(`(${expression});`);
+  if (!statement) return null;
+  return statement
+    .replace(/^\s*["']use strict["'];?/, '')
+    .replace(/;\s*$/, '')
+    .trim();
+}
+
+function identifiers(expression: string): string[] {
+  let sourceFile: ts.SourceFile;
+  try {
+    sourceFile = ts.createSourceFile('proof.ts', `(${expression});`, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  } catch {
+    return [];
+  }
+  const names = new Set<string>();
+  const visit = (node: ts.Node) => {
+    if (ts.isIdentifier(node)) {
+      const parent = node.parent;
+      const isPropertyName =
+        parent !== undefined &&
+        ((ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+          (ts.isPropertyAssignment(parent) && parent.name === node) ||
+          (ts.isMethodDeclaration(parent) && parent.name === node) ||
+          (ts.isPropertyDeclaration(parent) && parent.name === node));
+      if (!isPropertyName) {
+        const name = node.text;
+        if (!GLOBALS.has(name) && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) names.add(name);
+      }
+    }
+    node.forEachChild(visit);
+  };
+  visit(sourceFile);
+  return [...names];
+}
+
+function generateSource(
+  candidate: ProofCandidate,
+  title: string,
+  jsExpression: string,
+): string {
+  const { payload, expect, summary } = PAYLOADS[candidate.kind];
+  const sandboxLines: string[] = [];
+  for (const name of identifiers(candidate.expression)) {
+    const mode = candidate.bindings[name];
+    const value =
+      mode === 'payload'
+        ? 'PAYLOAD'
+        : mode === 'taint'
+          ? 'taint()'
+          : name === 'path'
+            ? 'nodePath'
+            : REAL_GLOBALS.has(name)
+              ? name
+              : 'stub()';
+    sandboxLines.push(`sandbox[${JSON.stringify(name)}] = ${value};`);
+  }
+
+  return `/**
+ * Generated by shipcheck (${candidate.kind} proof).
+ * Safe to run: imports nothing from the project, evaluates one expression in
+ * node:vm with a 250ms timeout.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import nodePath from 'node:path';
+import vm from 'node:vm';
+
+const PAYLOAD = ${JSON.stringify(payload)};
+const EXPECTED = ${JSON.stringify(expect)};
+const SOURCE = ${JSON.stringify(jsExpression)};
+
+function stub(): any {
+  const fn: any = (value: unknown) => value;
+  const proxy: any = new Proxy(fn, {
+    get: (_target, key) => (key === 'then' ? undefined : proxy),
+  });
+  return proxy;
+}
+
+function taint(): any {
+  const proxy: any = new Proxy(function () {}, {
+    get: (_target, key) =>
+      key === Symbol.toPrimitive || key === 'toString' ? () => PAYLOAD : proxy,
+    apply: () => proxy,
+  });
+  return proxy;
+}
+
+const sandbox: Record<string, any> = {};
+${sandboxLines.join('\n')}
+
+test(${JSON.stringify(`${title} — ${summary}`)}, () => {
+  const result = vm.runInNewContext(SOURCE, sandbox, { timeout: 250 });
+  const out = typeof result === 'string' ? result : String(result);
+  assert.ok(
+    out.includes(EXPECTED),
+    'payload did not reach ${candidate.sink.replace(/\\/g, '\\\\').replace(/'/g, "\\'")} unescaped; got: ' +
+      String(out).slice(0, 300)
+  );
+});
+`;
+}
+
+export interface ProofRunSummary {
+  attempted: number;
+  proven: number;
+  failed: number;
+}
+
+export async function runProofs(
+  root: string,
+  findings: Finding[],
+  candidates: ProofCandidate[],
+  log: (message: string) => void,
+): Promise<ProofRunSummary> {
+  const summary: ProofRunSummary = { attempted: 0, proven: 0, failed: 0 };
+  if (candidates.length === 0) return summary;
+
+  const byId = new Map(findings.map((finding) => [finding.id, finding]));
+  const dir = path.join(root, '.shipcheck', 'proofs');
+  await ensureDir(dir);
+
+  let generated = 0;
+  for (const candidate of candidates) {
+    if (generated >= MAX_PROOFS) break;
+    const finding = byId.get(candidate.findingId);
+    if (!finding || finding.ignored || finding.baseline) continue;
+    if (finding.status === 'refuted') continue;
+
+    const jsExpression = transpileExpression(candidate.expression);
+    if (!jsExpression) {
+      finding.evidence.push({
+        kind: 'dynamic-proof',
+        summary: 'Proof harness could not be generated for this expression.',
+      });
+      continue;
+    }
+    const js = transpile(generateSource(candidate, finding.title, jsExpression));
+    if (!js) {
+      finding.evidence.push({
+        kind: 'dynamic-proof',
+        summary: 'Proof harness failed to compile; finding stays at static confidence.',
+      });
+      continue;
+    }
+
+    generated++;
+    const fileName = `${finding.id}.test.mjs`;
+    const proofPath = path.join(dir, fileName);
+    await writeFile(proofPath, js);
+
+    // NODE_TEST_CONTEXT marks a child of a test runner; leaving it set makes
+    // the harness skip its own run when shipcheck itself is executed by a test.
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    delete env.NODE_OPTIONS;
+    const run = spawnSync(process.execPath, ['--test', proofPath], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 20000,
+      env,
+    });
+    summary.attempted++;
+    const output = `${run.stdout ?? ''}\n${run.stderr ?? ''}`.trim();
+    const ok = run.status === 0 && !/not ok|AssertionError/.test(output);
+    const relative = path.relative(root, proofPath).split(path.sep).join('/');
+
+    finding.proof = {
+      path: relative,
+      command: `node --test ${relative}`,
+      ok,
+      payload: PAYLOADS[candidate.kind].payload,
+      output: truncate(output.split('\n').slice(-14).join('\n'), 900),
+    };
+
+    finding.evidence.push({
+      kind: 'dynamic-proof',
+      summary: ok
+        ? `Proof executed: ${PAYLOADS[candidate.kind].summary}.`
+        : 'Proof harness ran but the payload did not reproduce; treat this finding as unverified.',
+      detail: `Sink: ${candidate.sink}`,
+      proofPath: relative,
+      transcript: finding.proof.output,
+    });
+
+    if (ok) {
+      finding.status = 'proven';
+      summary.proven++;
+    } else {
+      finding.status = 'suspected';
+      summary.failed++;
+    }
+    log(`proof ${ok ? 'passed' : 'did not reproduce'}: ${finding.ruleId} ${finding.file ?? ''}:${finding.line ?? ''}`);
+  }
+
+  return summary;
+}

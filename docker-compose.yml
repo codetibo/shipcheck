@@ -1,0 +1,43 @@
+services:
+  shipcheck:
+    build: .
+    image: shipcheck:local
+    container_name: shipcheck
+    ports:
+      - "${SHIPCHECK_PORT:-4173}:4173"
+    volumes:
+      # Dashboard database + scan history. Survives rebuilds.
+      - shipcheck-data:/data
+      # Point this at the folder that holds your repos. Scans write
+      # SECURITY.md / .shipcheck into each project, so it must be writable.
+      - "${SHIPCHECK_REPOS:-./repos}:/repos"
+    environment:
+      SHIPCHECK_DATA_DIR: /data
+      SHIPCHECK_HOST: 0.0.0.0
+      SHIPCHECK_PORT: 4173
+      # Set to 1 to skip the OSV dependency audit (air-gapped).
+      SHIPCHECK_OFFLINE: "${SHIPCHECK_OFFLINE:-}"
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --data-dir
+      - /data
+      - --register
+      - /repos
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4173/api/health"]
+      interval: 30s
+      timeout: 4s
+      retries: 3
+
+volumes:
+  shipcheck-data:

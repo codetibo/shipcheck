@@ -1,0 +1,358 @@
+# shipcheck
+
+**Self-hosted security auditing for codebases.** One command scans a repo for
+leaked secrets, dangerous code patterns and vulnerable dependencies, proves what
+it can actually prove, and answers the only question that matters before a
+release:
+
+```
+  my-app · /home/dev/my-app
+  ─────────────────────────────────────────────────────────────
+   NOT YET    2 blocking · score 68/100 · 7 findings
+  critical 1  ·  high 1  ·  medium 3  ·  low 2
+  ████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░  3 proven by execution
+
+  CRITICAL SQL built from request input ×1  proven
+  at  src/db/users.ts:41
+  why  Untrusted input is interpolated into a SQL statement...
+  fix  Use parameterised queries: pass values as bind parameters...
+```
+
+No account, no upload, no SaaS. Everything runs on your machine or your own
+server, and results land in the repo where they can be reviewed in a PR.
+
+---
+
+## 30-second start
+
+No account, no config file, no network calls except the dependency advisory
+lookup. From a checkout of this project:
+
+Requires Node 24 (for the built-in `node:sqlite` dashboard store).
+
+```bash
+npm ci && npm run build
+npm install -g .          # puts `shipcheck` on your PATH
+
+cd /path/to/your/repo
+shipcheck                 # scan + verdict
+shipcheck serve           # dashboard on http://127.0.0.1:4173
+```
+
+Published builds also run as `npx shipcheck`. Scan another path with
+`shipcheck scan ../another-repo`.
+
+Exit code is `0` for **SHIP** and `1` for **NOT YET**, so it drops straight into
+CI, pre-commit hooks and coding agents.
+
+With Docker:
+
+```bash
+docker compose up --build            # dashboard on :4173
+docker compose run --rm shipcheck scan /repos/my-app
+```
+
+---
+
+## Use it from a coding agent
+
+Add this to `AGENTS.md` / `CLAUDE.md`, or paste it into the agent:
+
+```markdown
+Before proposing a release, run `npx shipcheck scan --json` from the repo root.
+If the verdict is NOT YET, fix every blocking finding and re-run until the
+verdict is SHIP. Never edit shipcheck.config.json to make a finding disappear
+unless the user explicitly accepts the risk with a written reason.
+```
+
+The agent gets a single JSON object: verdict, blocking reasons, evidence, proof
+transcripts, fixes and file locations. No bespoke formatting to parse. The
+stable contract (`verdict.status`, `verdict.reasons[].fix`, `findings[].proof`)
+is documented in [`docs/agent.md`](docs/agent.md).
+
+---
+
+## What it scans
+
+| Surface | What it checks | Confidence |
+| --- | --- | --- |
+| **Secrets** | 14 provider formats (AWS, GitHub, GitLab, Stripe, Slack, Google, npm, SendGrid, OpenAI/Anthropic, private keys, JWTs, DB URLs) plus a high-entropy assignment heuristic | Format-validated. `proven` when the file is tracked by git or found in a commit |
+| **SAST** | 14 AST rules across TypeScript/JavaScript: SQL injection, command injection, `eval`, XSS sinks, path traversal, open redirect, SSRF, ReDoS, weak hashes, insecure randomness, `jwt` `none`, disabled TLS verification, wildcard CORS with credentials, `spawn({shell:true})` | Taint-tracked. `proven` when the sink argument can be re-executed with a payload |
+| **SCA** | Every resolved version in npm lockfiles, Python manifests (`poetry.lock`, `uv.lock`, `Pipfile.lock`, pinned `requirements*.txt`), Maven (`pom.xml`), Go (`go.mod`) and RubyGems (`Gemfile.lock`), queried against [OSV.dev](https://osv.dev) | `proven`: the exact resolved version is in the advisory's affected range |
+| **IaC / config** | Unpinned base images, root containers, secrets baked into `ENV`/`ARG`, `curl \| sh`, privileged/host-network compose services, `pull_request_target` + PR checkout, `permissions: write-all`, untrusted `${{ }}` in `run:`, committed `.env` | Config facts, `confirmed` |
+
+History is scanned as well. `git log --all -p` is parsed for credentials that
+were committed and later deleted — the finding carries the commit sha, author,
+date and historical path, because rotating a value does not remove it from
+existing clones, forks or CI caches.
+
+### It does not guess
+
+Every finding carries a status, and the status is visible everywhere — CLI,
+`SECURITY.md`, dashboard:
+
+- **proven** — we executed something. Either a proof harness reproduced the
+  dataflow, or an advisory matched the exact resolved version.
+- **confirmed** — direct static evidence (sink + source in the same file, a
+  provider-valid secret, a config fact). Strong, but not executed.
+- **suspected** — a heuristic (e.g. entropy-only secret) or a proof that did not
+  reproduce. Hidden from the verdict by default and never blocks unless
+  `policy.suspectedBlocks` is enabled.
+
+### Proofs, not promises
+
+For SAST sinks we generate a real `node:test` file:
+
+```
+.shipcheck/proofs/4f1c9a2b7d3e50618c21.test.mjs
+```
+
+It binds the attacker-controlled identifier to a payload, evaluates the exact
+sink argument in a `node:vm` sandbox with a 250 ms timeout, and asserts the
+payload survives unescaped:
+
+```text
+ok 1 - SQL built from request input — SQL payload reaches the query string
+# pass 1
+```
+
+The harness imports nothing from your project, is committed to the repo, and is
+safe to run in CI (`node --test .shipcheck/proofs`). A finding only becomes
+`proven` when that test passes; if it does not reproduce, the finding drops to
+`suspected` instead of being reported as fact.
+
+---
+
+## The verdict and the policy
+
+`shipcheck.config.json` (written by `shipcheck init`) is the whole policy:
+
+```json
+{
+  "version": 1,
+  "project": "my-app",
+  "scan": { "ignore": ["**/*.test.ts"], "sca": true },
+  "policy": {
+    "blockOn": ["critical", "high"],
+    "suspectedBlocks": false,
+    "minSeverity": "low",
+    "ignore": [
+      {
+        "rules": ["sast/path-traversal"],
+        "paths": ["src/legacy/**"],
+        "reason": "legacy uploader, paths are allowlisted upstream (SEC-412)",
+        "expires": "2027-03-01"
+      }
+    ]
+  }
+}
+```
+
+Rules of the verdict:
+
+1. A finding blocks when its severity is in `blockOn`, it is not ignored, it is
+   not baselined, and its status is `proven` or `confirmed`.
+2. `suspected` findings never block by default.
+3. An ignore must have a written `reason`; `expires` brings the finding back
+   automatically. Expired ignores are reported.
+4. A scanner that **errors** (e.g. OSV unreachable) blocks the verdict with a
+   `scan/<name>` reason. A scan that could not run cannot certify a repo. Use
+   `--offline` to *explicitly* accept that dependencies were not audited.
+5. **SHIP** only when nothing blocks and no scanner errored.
+
+### Adopting shipcheck in an existing repo
+
+```bash
+npx shipcheck scan --update-baseline   # accept today's findings
+```
+
+`.shipcheck/baseline.json` stores fingerprints. Future scans only block on new
+problems, so the policy can go in on day one without a 200-finding wall. Delete
+the file to reset.
+
+---
+
+## What lands in the repo
+
+```
+SECURITY.md                    summary, verdict, what blocks, fixes
+.shipcheck/last-scan.json      full machine-readable result
+.shipcheck/findings.md         every finding, evidence, proof transcript
+.shipcheck/proofs/*.test.mjs   runnable proofs
+.shipcheck/baseline.json       accepted findings (commit this)
+shipcheck.config.json          policy
+```
+
+`.shipcheck/` is gitignored by `shipcheck init` except the baseline, so proof
+artifacts and scan history do not churn the tree. Commit `SECURITY.md` if you
+want the status on the repo homepage.
+
+---
+
+## Dashboard
+
+```bash
+npx shipcheck serve --port 4173
+```
+
+- projects with verdict, blocking count and last scan
+- severity counts, posture score, scan history
+- blocking rules with why/fix and locations
+- findings table with severity/category/proof filters and search
+- detail drawer with static dataflow, advisory evidence, proof transcript
+- one-click **accept risk**, which writes an ignore rule with your reason into
+  `shipcheck.config.json` and rescans
+- rescan button per project
+
+It binds to `127.0.0.1` by default and stores data in SQLite
+(`node:sqlite`, no extra services). There is **no authentication**: it is a
+local operator console. In Docker it binds `0.0.0.0` so the port mapping works —
+put it behind your own auth/reverse proxy if you expose it beyond your machine.
+
+---
+
+## Self-hosted with Docker
+
+```yaml
+services:
+  shipcheck:
+    build: .
+    ports: ["4173:4173"]
+    volumes:
+      - shipcheck-data:/data
+      - /path/to/your/repos:/repos
+    environment:
+      SHIPCHECK_DATA_DIR: /data
+```
+
+```bash
+docker compose up -d --build
+# dashboard: http://localhost:4173
+# scan one project:
+docker compose run --rm shipcheck scan /repos/api
+```
+
+The image runs as the unprivileged `node` user with a read-only root filesystem,
+all capabilities dropped and `no-new-privileges`. `/data` is the only writable
+state; `/repos` must be writable because scans write `SECURITY.md` into projects.
+
+Environment variables: `SHIPCHECK_DATA_DIR`, `SHIPCHECK_HOST`,
+`SHIPCHECK_PORT`, `SHIPCHECK_OFFLINE=1`, `SHIPCHECK_DEBUG=1`.
+
+---
+
+## CI
+
+```yaml
+- uses: actions/setup-node@v4
+  with: { node-version: 24 }
+- run: npx shipcheck scan --json > shipcheck.json
+- if: always()
+  run: cat SECURITY.md
+```
+
+Exit `1` fails the job when the verdict is NOT YET. `--offline` is available for
+air-gapped runners, and `scan.osvApiUrl` can point at an OSV mirror.
+
+---
+
+## GitHub Action
+
+```yaml
+name: security
+on: [pull_request]
+permissions:
+  contents: read
+  pull-requests: write   # only needed for the verdict comment
+jobs:
+  shipcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # history scanning needs the commits, not just HEAD
+      - uses: your-org/shipcheck@v1
+        with:
+          comment: true
+          fail-on-verdict: true
+```
+
+The action scans the checked-out repo, posts **one sticky comment** on the PR
+(updated on every push instead of spamming new ones), writes a job summary, and
+fails the job when the verdict is NOT YET. Inputs: `path`, `github-token`,
+`comment`, `fail-on-verdict`, `offline`. Outputs: `verdict`, `blocking`.
+
+A fork PR runs with a read-only token; the action then logs a warning and skips
+the comment instead of failing the build. History scanning only sees the refs
+that were fetched: keep `fetch-depth: 0` on checkout for it to catch removed
+credentials.
+
+## CLI reference
+
+```
+shipcheck [scan] [dir]        scan + verdict (default command)
+shipcheck prove [id|--all]    run proof harnesses
+shipcheck report [dir]        regenerate SECURITY.md + findings.md
+shipcheck init [dir]          write shipcheck.config.json
+shipcheck policy [dir]        print the effective policy
+shipcheck serve [dir]         dashboard
+```
+
+Scan flags: `--json --offline --no-sca --no-sast --no-secrets --no-iac
+--no-prove --no-history --no-report --update-baseline --no-baseline --quiet -C <dir>`.
+
+Serve flags: `--port --host --data-dir --register <dir> --rescan`.
+
+Exit codes: `0` SHIP, `1` NOT YET, `2` error.
+
+---
+
+## Honest limits
+
+- **SAST is intra-file.** Sources tracked: `req/request/event/ctx` `.body`,
+  `.query`, `.params`, `.headers`, `.cookies`, plus `window.location`,
+  `searchParams`, `document.cookie` and `event.target.value`. Cross-module flows
+  and custom sanitizer wrappers are not modelled. It deliberately favours
+  precision over recall.
+- **SAST covers TypeScript/JavaScript only.** No Python/Go/Java yet.
+- **SCA covers npm, Python, Maven, Go and RubyGems.** It reads npm lockfiles,
+  `poetry.lock`, `uv.lock`, `Pipfile.lock`, fully pinned `requirements*.txt`,
+  `pom.xml`, `go.mod` and `Gemfile.lock`. No manifest means no dependency
+  verdict, which is reported as skipped rather than green; parent POMs and
+  Gradle builds are not resolved.
+- **History scanning is bounded** at 2000 commits / 64 MB / 25 s per run and
+  sees the refs that are present in the local clone. It finds deleted
+  credentials, not credentials on servers you never fetched. A shallow clone
+  is reported as an incomplete check, not a pass.
+- **Proofs demonstrate dataflow**, not a live exploit against a running app. They
+  show a payload reaches the dangerous argument unescaped.
+- Secrets are redacted in every output, including history findings. Validity of
+  a discovered credential is never tested by calling the provider.
+- No auth on the dashboard; run it locally or behind a proxy.
+
+---
+
+## Development
+
+```bash
+npm install
+npm run build
+npm test              # fixture repo + proofs + OSV mock + dashboard API
+node dist/src/cli.js scan tests/fixtures/vulnerable-app --offline
+```
+
+Layout:
+
+```
+src/cli.ts              commands, human output
+src/scan/               secrets, sast, sca, iac + orchestrator
+src/prove.ts            proof harness generation + node:test runner
+src/verdict.ts          policy, baseline, SHIP / NOT YET
+src/report/markdown.ts  SECURITY.md + findings.md
+src/store/db.ts         SQLite for the dashboard
+src/server/server.ts    JSON API + static dashboard
+web/                    dashboard (vanilla ES modules, no build)
+tests/                  node:test suite + intentionally vulnerable fixture
+```
+
+MIT licensed.

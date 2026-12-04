@@ -1,0 +1,702 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { emptyConfig } from '../src/config.js';
+import { saveBaseline, runScan } from '../src/scan/index.js';
+import { scanSca } from '../src/scan/sca.js';
+import { startServer } from '../src/server/server.js';
+import { openStore, recordScan } from '../src/store/db.js';
+import type { ScanContext, ScanResult } from '../src/types.js';
+import { scanConfigDefaults } from '../src/util.js';
+
+const FIXTURE = path.resolve('tests/fixtures/vulnerable-app');
+
+async function copyFixture(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-test-'));
+  const root = path.join(dir, 'app');
+  await fs.cp(FIXTURE, root, { recursive: true });
+  return root;
+}
+
+async function scan(root: string, overrides: Partial<Parameters<typeof runScan>[0]> = {}): Promise<ScanResult> {
+  return runScan({
+    root,
+    offline: true,
+    updateBaseline: false,
+    ignoreBaseline: false,
+    log: () => {},
+    ...overrides,
+  });
+}
+
+test('scan finds the fixture vulnerabilities, proves the SAST sinks and writes artifacts', async () => {
+  const root = await copyFixture();
+  const result = await scan(root);
+
+  assert.equal(result.verdict.status, 'NOT YET');
+  assert.ok(result.verdict.blockingCount >= 5, 'expected several blocking findings');
+  assert.ok(result.stats.filesScanned > 0);
+
+  const sql = result.findings.find((finding) => finding.ruleId === 'sast/sql-injection');
+  assert.ok(sql, 'SQL injection should be reported');
+  assert.equal(sql.status, 'proven', `SQL injection should be proven, got ${sql.status}`);
+  assert.ok(sql.proof?.ok, 'proof should pass');
+  assert.match(sql.proof?.output ?? '', /pass 1|pass 2/);
+  assert.match(sql.proof?.path ?? '', /^\.shipcheck\/proofs\/.+\.test\.mjs$/);
+  assert.ok(sql.evidence.some((evidence) => evidence.kind === 'dynamic-proof'));
+
+  const command = result.findings.find((finding) => finding.ruleId === 'sast/command-injection');
+  assert.ok(command, 'command injection should be reported');
+  assert.equal(command.status, 'proven');
+
+  const xss = result.findings.find((finding) => finding.ruleId === 'sast/xss-innerhtml');
+  assert.ok(xss, 'XSS sink should be reported');
+  assert.equal(xss.status, 'proven');
+
+  const secret = result.findings.find((finding) => finding.ruleId === 'secrets/generic-credential');
+  assert.ok(secret, 'hardcoded credential should be detected');
+  assert.equal(secret.category, 'secrets');
+  assert.ok(secret.snippet, 'secret finding needs a redacted snippet');
+  assert.ok(!secret.snippet!.includes('Zx8Qp2Vr7Lm4Xw9Tn6Bs3Hd5'), 'secret must never be printed in full');
+
+  assert.ok(
+    result.findings.some((finding) => finding.ruleId === 'iac/docker-latest-tag'),
+    'unpinned Docker base image should be reported',
+  );
+  assert.ok(
+    result.findings.some((finding) => finding.ruleId === 'iac/workflow-pull-request-target'),
+    'pull_request_target workflow should be reported',
+  );
+
+  const security = await fs.readFile(path.join(root, 'SECURITY.md'), 'utf8');
+  assert.match(security, /NOT YET/);
+  assert.match(security, /What is blocking/);
+
+  const findingsMd = await fs.readFile(path.join(root, '.shipcheck', 'findings.md'), 'utf8');
+  assert.match(findingsMd, /Proof:/);
+  assert.match(findingsMd, /SQL payload reaches the query string/);
+
+  const json = JSON.parse(await fs.readFile(path.join(root, '.shipcheck', 'last-scan.json'), 'utf8')) as ScanResult;
+  assert.equal(json.schemaVersion, 1);
+  assert.equal(json.verdict.status, 'NOT YET');
+
+  const proofs = await fs.readdir(path.join(root, '.shipcheck', 'proofs'));
+  assert.ok(proofs.length >= 3, 'expected proof harnesses on disk');
+});
+
+test('ignores with a reason remove findings from the verdict, and expiry restores them', async () => {
+  const root = await copyFixture();
+  await fs.writeFile(
+    path.join(root, 'shipcheck.config.json'),
+    JSON.stringify({
+      version: 1,
+      policy: {
+        blockOn: ['critical', 'high'],
+        ignore: [{ rules: ['sast/*'], reason: 'fixture: reviewing in a PR', expires: '2999-01-01' }],
+      },
+    }),
+  );
+
+  const result = await scan(root);
+  const sql = result.findings.find((finding) => finding.ruleId === 'sast/sql-injection');
+  assert.ok(sql?.ignored, 'SQL injection should be ignored by policy');
+  assert.equal(sql?.ignored?.reason, 'fixture: reviewing in a PR');
+  assert.equal(sql?.blocking, false);
+  assert.ok(result.verdict.policy.ignoreCount >= 3);
+  assert.ok(!result.verdict.reasons.some((reason) => reason.category === 'sast'));
+
+  await fs.writeFile(
+    path.join(root, 'shipcheck.config.json'),
+    JSON.stringify({
+      version: 1,
+      policy: {
+        blockOn: ['critical', 'high'],
+        ignore: [{ rules: ['sast/*'], reason: 'stale exception', expires: '2000-01-01' }],
+      },
+    }),
+  );
+  const stale = await scan(root);
+  const sqlAgain = stale.findings.find((finding) => finding.ruleId === 'sast/sql-injection');
+  assert.equal(sqlAgain?.ignored, null, 'expired ignores must not apply');
+  assert.equal(sqlAgain?.blocking, true);
+  assert.ok(stale.verdict.policy.expiredIgnores >= 1);
+});
+
+test('a baseline lets an existing repo adopt the policy without blocking on day one', async () => {
+  const root = await copyFixture();
+  const first = await scan(root);
+  assert.equal(first.verdict.status, 'NOT YET');
+  await saveBaseline(root, first.findings);
+
+  const second = await scan(root);
+  assert.equal(second.verdict.status, 'SHIP', second.verdict.reasons.map((r) => r.ruleId).join(', '));
+  assert.ok(second.verdict.policy.baselineCount > 0);
+  assert.equal(second.verdict.blockingCount, 0);
+
+  // A new problem after the baseline still blocks.
+  await fs.writeFile(
+    path.join(root, 'src/new.ts'),
+    `export function leak(req: { query: Record<string, string> }) {\n  const cmd = req.query.cmd;\n  exec(\`ls \${cmd}\`);\n}\n`,
+  );
+  const third = await scan(root);
+  assert.equal(third.verdict.status, 'NOT YET');
+});
+
+test('SCA resolves lockfile versions and maps OSV advisories to a proven finding', async () => {
+  const root = await copyFixture();
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(body) as { queries: Array<{ package: { name: string }; version: string }> };
+      const results = parsed.queries.map((query) =>
+        query.package.name === 'lodash' && query.version === '4.17.20'
+          ? {
+              vulns: [
+                {
+                  id: 'GHSA-test-0001',
+                  summary: 'Prototype pollution in lodash',
+                  details: 'Untrusted input can reach Object.prototype with a crafted key.',
+                  database_specific: { severity: 'HIGH' },
+                  affected: [
+                    {
+                      package: { name: 'lodash', ecosystem: 'npm' },
+                      ranges: [{ type: 'SEMVER', events: [{ fixed: '4.17.21' }] }],
+                    },
+                  ],
+                  references: [{ type: 'ADVISORY', url: 'https://example.invalid/advisory' }],
+                },
+              ],
+            }
+          : {},
+      );
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ results }));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+
+  const config = emptyConfig('fixture');
+  config.scan = { ...scanConfigDefaults(), osvApiUrl: `http://127.0.0.1:${port}` };
+  const ctx: ScanContext = {
+    root,
+    config,
+    log: () => {},
+    files: async () => [],
+  };
+
+  try {
+    const result = await scanSca(ctx);
+    assert.equal(result.status, 'ok');
+    assert.equal(result.findings.length, 1);
+    const finding = result.findings[0]!;
+    assert.equal(finding.ruleId, 'sca/GHSA-test-0001');
+    assert.equal(finding.status, 'proven');
+    assert.equal(finding.severity, 'high');
+    assert.equal(finding.dependency?.name, 'lodash');
+    assert.equal(finding.dependency?.version, '4.17.20');
+    assert.equal(finding.dependency?.fixedIn, '4.17.21');
+    assert.equal(finding.dependency?.direct, true);
+    assert.ok(finding.evidence.some((evidence) => evidence.kind === 'advisory'));
+    assert.match(finding.fix, /4\.17\.21/);
+  } finally {
+    server.close();
+  }
+});
+
+test('a dependency audit that cannot run makes the verdict incomplete instead of silently passing', async () => {
+  const root = await copyFixture();
+  await fs.writeFile(
+    path.join(root, 'shipcheck.config.json'),
+    JSON.stringify({ version: 1, scan: { osvApiUrl: 'http://127.0.0.1:9' } }),
+  );
+  const result = await runScan({
+    root,
+    offline: false,
+    updateBaseline: false,
+    ignoreBaseline: false,
+    log: () => {},
+  });
+  const sca = result.scanners.find((scanner) => scanner.name === 'sca');
+  assert.equal(sca?.status, 'error');
+  assert.ok(result.verdict.reasons.some((reason) => reason.ruleId === 'scan/sca'));
+  assert.equal(result.verdict.status, 'NOT YET');
+});
+
+test('dashboard API serves projects, findings and the static app', async () => {
+  const root = await copyFixture();
+  const result = await scan(root, { writeReport: false });
+
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-db-'));
+  const store = openStore(dataDir);
+  recordScan(store, result);
+
+  const running = await startServer({ store, host: '127.0.0.1', port: 0 });
+  try {
+    const projects = (await (await fetch(`${running.url}/api/projects`)).json()) as {
+      projects: Array<{ id: string; name: string; verdict: string }>;
+    };
+    assert.equal(projects.projects.length, 1);
+    assert.equal(projects.projects[0]!.name, 'vulnerable-app');
+    assert.equal(projects.projects[0]!.verdict, 'NOT YET');
+
+    const detail = (await (await fetch(`${running.url}/api/projects/${projects.projects[0]!.id}`)).json()) as {
+      latest: ScanResult;
+      history: unknown[];
+    };
+    assert.equal(detail.latest.findings.length, result.findings.length);
+    assert.ok(detail.history.length >= 1);
+
+    const summary = (await (await fetch(`${running.url}/api/summary`)).json()) as { blocking: number };
+    assert.ok(summary.blocking > 0);
+
+    const html = await (await fetch(`${running.url}/`)).text();
+    assert.match(html, /shipcheck/);
+    assert.match(html, /app\.js/);
+
+    const health = await fetch(`${running.url}/api/health`);
+    assert.equal(health.status, 200);
+
+    const traversal = await fetch(`${running.url}/%2e%2e%2fpackage.json`);
+    assert.notEqual(traversal.status, 200);
+  } finally {
+    await running.close();
+    store.db.close();
+  }
+});
+
+/* ------------------------------------------------------- git history */
+
+function runGit(root: string, args: string[]): string {
+  return execFileSync('git', ['-C', root, ...args], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Shipcheck Test',
+      GIT_AUTHOR_EMAIL: 'test@shipcheck.local',
+      GIT_COMMITTER_NAME: 'Shipcheck Test',
+      GIT_COMMITTER_EMAIL: 'test@shipcheck.local',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+    },
+  });
+}
+
+/** Built at runtime so this file never contains a literal that scanners flag. */
+const FAKE_STRIPE_KEY = ['sk', 'live', '9fK2mQ7pX4vN8sT1wZ6yB3cD'].join('_');
+
+test('git history finds secrets that were removed from HEAD', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-history-'));
+  await fs.mkdir(path.join(root, 'src'), { recursive: true });
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'history-fixture' }));
+  await fs.writeFile(
+    path.join(root, 'src', 'billing.ts'),
+    `export const billingKey = '${FAKE_STRIPE_KEY}';\n`,
+  );
+  runGit(root, ['init', '-q']);
+  runGit(root, ['add', '.']);
+  runGit(root, ['commit', '-qm', 'add billing integration']);
+
+  await fs.writeFile(
+    path.join(root, 'src', 'billing.ts'),
+    'export const billingKey = process.env.STRIPE_KEY;\n',
+  );
+  runGit(root, ['add', '.']);
+  runGit(root, ['commit', '-qm', 'move billing key to env']);
+
+  const result = await scan(root);
+
+  const treeFindings = result.findings.filter(
+    (finding) => finding.ruleId === 'secrets/stripe-key' && !finding.history,
+  );
+  assert.equal(treeFindings.length, 0, 'the key is gone from the working tree');
+
+  const history = result.findings.find(
+    (finding) => finding.ruleId === 'secrets/stripe-key' && finding.history,
+  );
+  assert.ok(history, 'expected a history finding for the removed key');
+  assert.equal(history.status, 'proven');
+  assert.equal(history.category, 'secrets');
+  assert.equal(history.file, 'src/billing.ts');
+  assert.match(history.history!.commit, /^[0-9a-f]{40}$/);
+  assert.equal(history.history!.stillInHead, false);
+  assert.ok(!history.snippet!.includes(FAKE_STRIPE_KEY), 'history snippets stay redacted');
+  assert.match(history.message, /git history/i);
+  assert.match(history.fix, /filter-repo|BFG/);
+  assert.ok(
+    history.evidence.some((evidence) => evidence.kind === 'git' && /commit/i.test(evidence.summary)),
+    'evidence should name the commit',
+  );
+
+  const withoutHistory = await scan(root, { history: false, writeReport: false });
+  assert.ok(
+    !withoutHistory.findings.some((finding) => finding.history),
+    '--no-history must skip history scanning',
+  );
+});
+
+test('a shallow clone is reported as an incomplete history, not a pass', async () => {
+  const source = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-shallow-src-'));
+  await fs.writeFile(path.join(source, 'package.json'), JSON.stringify({ name: 'shallow-fixture' }));
+  await fs.writeFile(path.join(source, 'leak.ts'), `export const token = '${FAKE_STRIPE_KEY}';\n`);
+  runGit(source, ['init', '-q']);
+  runGit(source, ['add', '.']);
+  runGit(source, ['commit', '-qm', 'add credential']);
+  await fs.writeFile(path.join(source, 'leak.ts'), 'export const token = process.env.TOKEN;\n');
+  runGit(source, ['add', '.']);
+  runGit(source, ['commit', '-qm', 'remove credential']);
+
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-shallow-'));
+  const clone = path.join(parent, 'clone');
+  execFileSync('git', ['clone', '--depth', '1', '--no-local', `file://${source}`, clone], {
+    stdio: 'ignore',
+  });
+
+  const result = await scan(clone, { offline: false });
+  const secrets = result.scanners.find((scanner) => scanner.name === 'secrets');
+  assert.equal(secrets?.status, 'error', 'incomplete history must not look green');
+  assert.match(secrets?.detail ?? '', /shallow/i);
+  assert.equal(result.verdict.status, 'NOT YET');
+  assert.ok(
+    !result.findings.some((finding) => finding.history),
+    'a depth-1 clone cannot see the removed commit',
+  );
+});
+
+/* ------------------------------------------------------------ python */
+
+interface OsvQuery {
+  package: { name: string; ecosystem: string };
+  version: string;
+}
+
+function pypiAdvisory(id: string, name: string, fixed: string) {
+  return {
+    id,
+    summary: `Known issue in ${name}`,
+    database_specific: { severity: 'HIGH' },
+    affected: [
+      {
+        package: { name, ecosystem: 'PyPI' },
+        ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed }] }],
+      },
+    ],
+  };
+}
+
+async function startOsvMock(
+  respond: (query: OsvQuery) => unknown,
+  details: Record<string, unknown> = {},
+) {
+  const queries: OsvQuery[] = [];
+  const detailRequests: string[] = [];
+  const server = http.createServer((req, res) => {
+    if ((req.method ?? 'GET') === 'GET' && req.url?.startsWith('/v1/vulns/')) {
+      const id = decodeURIComponent(req.url.slice('/v1/vulns/'.length));
+      detailRequests.push(id);
+      const detail = details[id];
+      if (!detail) {
+        res.writeHead(404);
+        res.end('{"message":"not found"}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(detail));
+      return;
+    }
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(body) as { queries: OsvQuery[] };
+      for (const query of parsed.queries) queries.push(query);
+      const results = parsed.queries.map((query) => respond(query) ?? {});
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ results }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    queries,
+    detailRequests,
+    close: () => server.close(),
+  };
+}
+
+async function pythonContext(root: string, osvApiUrl: string): Promise<ScanContext> {
+  const config = emptyConfig('python-fixture');
+  config.scan = { ...scanConfigDefaults(), osvApiUrl };
+  return { root, config, log: () => {}, files: async () => [] };
+}
+
+test('Python requirements.txt resolves pinned versions and maps PyPI advisories', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-pip-'));
+  await fs.writeFile(
+    path.join(root, 'requirements.txt'),
+    'Django==4.2.0\nrequests==2.31.0\nflask>=3.0  # range, not auditable\n-r base.txt\n',
+  );
+
+  const advisory = pypiAdvisory('GHSA-py-1', 'django', '4.2.1');
+  const mock = await startOsvMock(
+    (query) => (query.package.name === 'django' ? { vulns: [{ id: advisory.id }] } : {}),
+    { [advisory.id]: advisory },
+  );
+  try {
+    const result = await scanSca(await pythonContext(root, mock.url));
+    assert.equal(result.status, 'ok');
+    assert.deepEqual(mock.detailRequests, ['GHSA-py-1'], 'batch ids must be hydrated');
+    assert.equal(mock.queries.length, 2, 'only pinned requirements are auditable');
+    assert.ok(mock.queries.every((query) => query.package.ecosystem === 'PyPI'));
+    assert.deepEqual(mock.queries.map((query) => query.package.name).sort(), ['django', 'requests']);
+
+    const finding = result.findings[0]!;
+    assert.equal(finding.dependency?.ecosystem, 'PyPI');
+    assert.equal(finding.dependency?.version, '4.2.0');
+    assert.equal(finding.dependency?.fixedIn, '4.2.1');
+    assert.equal(finding.dependency?.direct, true);
+    assert.match(finding.fix, /pip install "django==4\.2\.1"/);
+    assert.match(finding.title, /django==4\.2\.0/);
+  } finally {
+    mock.close();
+  }
+});
+
+test('poetry.lock is parsed for PyPI packages', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-poetry-'));
+  await fs.writeFile(
+    path.join(root, 'poetry.lock'),
+    [
+      '[[package]]',
+      'name = "Django"',
+      'version = "4.2.0"',
+      '',
+      '[package.dependencies]',
+      'asgiref = ">=3.6"',
+      '',
+      '[[package]]',
+      'name = "asgiref"',
+      'version = "3.7.2"',
+      '',
+    ].join('\n'),
+  );
+
+  const advisory = {
+    id: 'GHSA-py-2',
+    summary: 'Known issue in django',
+    severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }],
+    affected: [
+      {
+        package: { name: 'django', ecosystem: 'PyPI' },
+        ranges: [
+          { type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '4.2.3' }, { fixed: '4.2.10' }] },
+        ],
+      },
+    ],
+  };
+  const mock = await startOsvMock(
+    (query) => (query.package.name === 'django' ? { vulns: [{ id: advisory.id }] } : {}),
+    { [advisory.id]: advisory },
+  );
+  try {
+    const result = await scanSca(await pythonContext(root, mock.url));
+    assert.equal(result.status, 'ok');
+    assert.deepEqual(mock.queries.map((query) => query.package.name).sort(), ['asgiref', 'django']);
+    assert.ok(mock.queries.every((query) => query.package.ecosystem === 'PyPI'));
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.findings[0]!.severity, 'critical', 'CVSS vector maps to a base score');
+    assert.equal(result.findings[0]!.dependency?.fixedIn, '4.2.3', 'closest fix above 4.2.0');
+  } finally {
+    mock.close();
+  }
+});
+
+test('Maven, Go and RubyGems manifests are audited through OSV', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-polyglot-'));
+  await fs.writeFile(
+    path.join(root, 'pom.xml'),
+    `<project><dependencies>
+      <dependency><groupId>org.apache.logging.log4j</groupId><artifactId>log4j-core</artifactId><version>2.14.1</version></dependency>
+      <dependency><groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version><scope>test</scope></dependency>
+    </dependencies></project>`,
+  );
+  await fs.writeFile(
+    path.join(root, 'go.mod'),
+    'module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.6.0\n\tgithub.com/stretchr/testify v1.7.0 // indirect\n)\n',
+  );
+  await fs.writeFile(
+    path.join(root, 'Gemfile.lock'),
+    'GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (2.2.0)\n      concurrent-ruby (~> 1.0)\n\nPLATFORMS\n  ruby\n',
+  );
+  await fs.writeFile(path.join(root, 'Gemfile'), 'source "https://rubygems.org"\ngem "rack"\n');
+
+  const advisories: Record<string, unknown> = {
+    'GHSA-mvn': pypiAdvisory('GHSA-mvn', 'org.apache.logging.log4j:log4j-core', '2.17.1'),
+    'GHSA-go': pypiAdvisory('GHSA-go', 'github.com/gin-gonic/gin', '1.7.0'),
+    'GHSA-ruby': pypiAdvisory('GHSA-ruby', 'rack', '2.2.6'),
+  };
+  const advisoryIdFor: Record<string, string> = {
+    'org.apache.logging.log4j:log4j-core': 'GHSA-mvn',
+    'github.com/gin-gonic/gin': 'GHSA-go',
+    rack: 'GHSA-ruby',
+  };
+  const mock = await startOsvMock(
+    (query) =>
+      advisoryIdFor[query.package.name]
+        ? { vulns: [{ id: advisoryIdFor[query.package.name] }] }
+        : {},
+    advisories,
+  );
+  try {
+    const result = await scanSca(await pythonContext(root, mock.url));
+    assert.equal(result.status, 'ok');
+    assert.deepEqual(
+      [...new Set(mock.queries.map((query) => query.package.ecosystem))].sort(),
+      ['Go', 'Maven', 'RubyGems'],
+    );
+    assert.ok(mock.queries.every((query) => query.package.ecosystem !== 'PyPI'));
+    assert.deepEqual(
+      mock.queries.map((query) => query.package.name).sort(),
+      ['github.com/gin-gonic/gin', 'github.com/stretchr/testify', 'org.apache.logging.log4j:log4j-core', 'rack'],
+      'test-scope Maven deps are skipped, indirect Go deps are audited',
+    );
+
+    assert.equal(result.findings.length, 3);
+    const maven = result.findings.find((finding) => finding.dependency?.ecosystem === 'Maven')!;
+    assert.equal(maven.severity, 'high');
+    assert.equal(maven.dependency?.direct, true);
+    assert.match(maven.fix, /update org\.apache\.logging\.log4j:log4j-core to 2\.17\.1 in pom\.xml/);
+
+    const go = result.findings.find((finding) => finding.dependency?.ecosystem === 'Go')!;
+    assert.equal(go.dependency?.fixedIn, '1.7.0');
+    assert.match(go.fix, /go get github\.com\/gin-gonic\/gin@v1\.7\.0/);
+
+    const ruby = result.findings.find((finding) => finding.dependency?.ecosystem === 'RubyGems')!;
+    assert.equal(ruby.dependency?.name, 'rack');
+    assert.equal(ruby.dependency?.fixedIn, '2.2.6');
+    assert.equal(ruby.dependency?.direct, true);
+    assert.match(ruby.fix, /bundle update rack/);
+  } finally {
+    mock.close();
+  }
+});
+
+/* -------------------------------------------------- PR verdict comment */
+
+test('PR comment script posts once and updates the sticky comment', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-comment-'));
+  const scanFile = path.join(root, 'scan.json');
+  const summaryFile = path.join(root, 'summary.md');
+
+  const report = {
+    verdict: {
+      status: 'NOT YET',
+      score: 62,
+      blockingCount: 2,
+      headline: 'NOT YET — 2 blocking findings',
+      counts: { critical: 1, high: 1, medium: 0, low: 0, info: 0, total: 2, proven: 1 },
+      policy: {
+        blockOn: ['critical', 'high'],
+        suspectedBlocks: false,
+        ignoreCount: 0,
+        expiredIgnores: 0,
+        baselineCount: 0,
+      },
+      reasons: [
+        {
+          ruleId: 'sast/sql-injection',
+          title: 'SQL built from request input',
+          severity: 'critical',
+          status: 'proven',
+          count: 1,
+          why: 'Request input reaches a SQL statement.',
+          fix: 'Use parameterised queries.',
+          findingIds: ['abc'],
+          locations: ['src/db.ts:10'],
+        },
+      ],
+    },
+    scanners: [{ name: 'sast', status: 'ok', findings: 1, durationMs: 5 }],
+    findings: [],
+  };
+  await fs.writeFile(scanFile, JSON.stringify(report));
+
+  let posted: string | null = null;
+  const requests: Array<{ method: string; url: string; body: string }> = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      requests.push({ method: req.method ?? '', url: req.url ?? '', body });
+      if ((req.method ?? 'GET') === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(posted ? [{ id: 99, body: posted }] : []));
+        return;
+      }
+      posted = (JSON.parse(body) as { body: string }).body;
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 123 }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+
+  const env = {
+    ...process.env,
+    GITHUB_TOKEN: 'test-token',
+    GITHUB_API_URL: `http://127.0.0.1:${port}`,
+    GITHUB_REPOSITORY: 'acme/app',
+    PR_NUMBER: '7',
+    SCAN_JSON: scanFile,
+    GITHUB_STEP_SUMMARY: summaryFile,
+    GITHUB_EVENT_PATH: '',
+  };
+
+  const runScript = () =>
+    new Promise<{ status: number; stderr: string }>((resolve) => {
+      const child = spawn(process.execPath, [path.resolve('scripts/pr-comment.mjs')], { env });
+      let stderr = '';
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk;
+      });
+      child.on('close', (code) => resolve({ status: code ?? -1, stderr }));
+    });
+
+  try {
+    const first = await runScript();
+    assert.equal(first.status, 0, first.stderr);
+    const post = requests.find((request) => request.method === 'POST');
+    assert.ok(post, 'expected a POST on the first run');
+    assert.match(post!.url, /\/repos\/acme\/app\/issues\/7\/comments/);
+    assert.match(post!.body, /shipcheck-report/);
+    assert.match(post!.body, /NOT YET/);
+    assert.match(post!.body, /SQL built from request input/);
+    assert.match(post!.body, /Use parameterised queries/);
+
+    const summary = await fs.readFile(summaryFile, 'utf8');
+    assert.match(summary, /NOT YET/);
+
+    const second = await runScript();
+    assert.equal(second.status, 0, second.stderr);
+    const patch = requests.find((request) => request.method === 'PATCH');
+    assert.ok(patch, 'expected a PATCH for the existing sticky comment');
+    assert.match(patch!.url, /\/repos\/acme\/app\/issues\/comments\/99/);
+  } finally {
+    server.close();
+  }
+});

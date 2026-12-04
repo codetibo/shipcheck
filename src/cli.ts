@@ -1,0 +1,502 @@
+#!/usr/bin/env node
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import process from 'node:process';
+import { loadConfig, saveConfig, starterConfig, emptyConfig } from './config.js';
+import { runProofs } from './prove.js';
+import {
+  loadBaseline,
+  refreshArtifacts,
+  runScan,
+} from './scan/index.js';
+import { applyPolicy, computeVerdict } from './verdict.js';
+import { renderSecurity } from './report/markdown.js';
+import {
+  findProjectIdByPath,
+  openStore,
+  recordScan,
+} from './store/db.js';
+import { startServer } from './server/server.js';
+import type { ScanResult, Severity } from './types.js';
+import {
+  color,
+  parseArgs,
+  plural,
+  readJson,
+  SEVERITY_COLOR,
+  severityBar,
+  truncate,
+} from './util.js';
+
+const VERSION = '0.1.0';
+
+const SEVERITY_LABEL: Record<Severity, string> = {
+  critical: 'CRITICAL',
+  high: 'HIGH',
+  medium: 'MEDIUM',
+  low: 'LOW',
+  info: 'INFO',
+};
+
+const SEVERITY_ORDER: Severity[] = ['critical', 'high', 'medium', 'low'];
+
+function wrap(text: string, width: number, indent: string): string {
+  const words = text.split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let line = '';
+  for (const word of words) {
+    if (line && (line + word).length > width) {
+      lines.push(line.trimEnd());
+      line = `${word} `;
+    } else {
+      line += `${word} `;
+    }
+  }
+  if (line.trim()) lines.push(line.trimEnd());
+  return lines.join(`\n${indent}`);
+}
+
+function displayPath(target: string): string {
+  const relative = path.relative(process.cwd(), target);
+  return relative && !relative.startsWith('..') ? relative : target;
+}
+
+function printHelp(): void {
+  console.log(`
+  ${color.bold('shipcheck')} ${color.gray(`v${VERSION}`)} — self-hosted security auditing
+
+  ${color.bold('Usage')}
+    shipcheck                        scan the current repo, print the verdict
+    shipcheck scan [dir]             same, explicit
+    shipcheck prove [id|--all]       run proof harnesses for findings
+    shipcheck report [dir]           regenerate SECURITY.md + .shipcheck/findings.md
+    shipcheck init [dir]             write shipcheck.config.json
+    shipcheck policy [dir]           print the effective policy
+    shipcheck serve [dir]            local dashboard (default 127.0.0.1:4173)
+
+  ${color.bold('Scan options')}
+    --json              machine-readable output (one object)
+    --offline           skip the OSV dependency audit explicitly
+    --no-sca            skip dependencies
+    --no-sast           skip code analysis
+    --no-secrets        skip credential scanning
+    --no-iac            skip Dockerfile / CI / env checks
+    --no-prove          do not run dynamic proofs
+    --no-history        do not scan git history for removed secrets
+    --no-report         do not write SECURITY.md / .shipcheck artifacts
+    --update-baseline   accept current findings as the baseline
+    --no-baseline       ignore an existing baseline for this run
+    --quiet             verdict only
+    -C <dir>            run against another directory
+
+  ${color.bold('Serve options')}
+    --port <n>          default 4173
+    --host <addr>       default 127.0.0.1 (use 0.0.0.0 in Docker)
+    --data-dir <dir>    default <repo>/.shipcheck (or SHIPCHECK_DATA_DIR)
+    --register <dir>    register a project (or every project in a folder)
+    --rescan            rescan registered projects on startup
+
+  ${color.bold('Exit codes')}
+    0 SHIP    1 NOT YET    2 error / bad usage
+`);
+}
+
+/* -------------------------------------------------------------------- scan */
+
+function printHuman(result: ScanResult, artifactsWritten = true): void {
+  const v = result.verdict;
+  const statusBadge = v.status === 'SHIP' ? color.bgGreen(`  ${v.status}  `) : color.bgRed(` ${v.status} `);
+  const git = result.project.git?.branch ? ` ${color.gray(`(${result.project.git.branch}${result.project.git.dirty ? '*' : ''})`)}` : '';
+  console.log('');
+  console.log(`  ${color.bold(result.project.name)}${git} ${color.gray('·')} ${color.gray(result.project.path)}`);
+  console.log(color.gray(`  ${'─'.repeat(74)}`));
+  console.log(`  ${statusBadge}   ${color.bold(`${v.blockingCount} blocking`)} ${color.gray('·')} score ${color.bold(`${v.score}/100`)} ${color.gray(`· ${plural(v.counts.total, 'finding')}`)}`);
+  const counts = SEVERITY_ORDER.map((severity) =>
+    v.counts[severity] > 0
+      ? SEVERITY_COLOR[severity](`${severity} ${v.counts[severity]}`)
+      : color.gray(`${severity} 0`),
+  ).join(color.gray('  ·  '));
+  console.log(`  ${counts}`);
+  console.log(`  ${severityBar(v.counts, 40)}  ${color.gray(`${v.counts.proven} proven by execution`)}`);
+  console.log('');
+
+  if (v.reasons.length === 0) {
+    console.log(`  ${color.green('✓')} ${v.headline}`);
+  } else {
+    console.log(`  ${color.bold(v.headline)}`);
+  }
+
+  for (const reason of v.reasons.slice(0, 10)) {
+    const severity = SEVERITY_COLOR[reason.severity](SEVERITY_LABEL[reason.severity].padEnd(8));
+    const status =
+      reason.status === 'proven'
+        ? color.green('proven')
+        : reason.status === 'confirmed'
+          ? color.yellow('confirmed')
+          : color.gray('unverified');
+    console.log('');
+    console.log(`  ${severity} ${color.bold(reason.title)} ${color.gray(`×${reason.count}`)}  ${status}`);
+    if (reason.locations.length) {
+      console.log(`  ${color.gray('at ')} ${color.cyan(reason.locations.slice(0, 4).join(', '))}`);
+    }
+    console.log(`  ${color.gray('why')}  ${wrap(reason.why, 84, '       ')}`);
+    console.log(`  ${color.gray('fix')}  ${wrap(reason.fix, 84, '       ')}`);
+  }
+  if (v.reasons.length > 10) {
+    console.log(color.gray(`\n  … and ${v.reasons.length - 10} more blocking rules (see .shipcheck/findings.md)`));
+  }
+
+  const skipped = result.scanners.filter((s) => s.status !== 'ok');
+  if (skipped.length) {
+    console.log('');
+    for (const scanner of skipped) {
+      console.log(`  ${color.gray('•')} ${color.gray(`${scanner.name} ${scanner.status}`)} ${color.gray(scanner.detail ?? '')}`);
+    }
+  }
+
+  if (v.policy.baselineCount || v.policy.ignoreCount) {
+    const parts: string[] = [];
+    if (v.policy.baselineCount) parts.push(`${v.policy.baselineCount} baselined`);
+    if (v.policy.ignoreCount) parts.push(`${v.policy.ignoreCount} ignored`);
+    console.log(`\n  ${color.gray(`accepted: ${parts.join(' · ')}`)}`);
+  }
+
+  console.log('');
+  if (artifactsWritten) {
+    console.log(color.gray(`  artifacts  SECURITY.md · .shipcheck/findings.md · .shipcheck/last-scan.json`));
+  }
+  console.log(color.gray(`  next       npx shipcheck prove --all   |   npx shipcheck serve`));
+  console.log('');
+}
+
+async function persist(root: string, result: ScanResult): Promise<void> {
+  // Recording is best effort: a read-only checkout must still produce a verdict.
+  try {
+    const dataDir = process.env.SHIPCHECK_DATA_DIR
+      ? path.resolve(process.env.SHIPCHECK_DATA_DIR)
+      : path.join(root, '.shipcheck');
+    const store = openStore(dataDir);
+    recordScan(store, result);
+    store.db.close();
+  } catch {
+    /* dashboard persistence is optional */
+  }
+}
+
+async function scanCommand(root: string, flags: Record<string, string | boolean>): Promise<number> {
+  const all = ['secrets', 'sast', 'sca', 'iac'] as const;
+  const enabled = all.filter((name) => !flags[`no-${name}`]);
+  if (enabled.length === 0) {
+    console.error('All scanners are disabled; nothing to do.');
+    return 2;
+  }
+  const only = enabled.length === all.length ? undefined : [...enabled];
+
+  const result = await runScan({
+    root,
+    offline: Boolean(flags.offline),
+    only,
+    updateBaseline: Boolean(flags['update-baseline']),
+    ignoreBaseline: Boolean(flags['no-baseline']),
+    prove: !flags['no-prove'],
+    history: flags['no-history'] ? false : undefined,
+    writeReport: !flags['no-report'],
+    log: flags.json || flags.quiet ? () => {} : (message) => console.log(color.gray(`  ${message}`)),
+  });
+
+  await persist(root, result);
+
+  if (flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else if (flags.quiet) {
+    console.log(`${result.verdict.status} — ${result.verdict.headline.split(' — ').slice(1).join(' — ') || result.verdict.headline}`);
+  } else {
+    printHuman(result, !flags['no-report']);
+  }
+  return result.verdict.status === 'SHIP' ? 0 : 1;
+}
+
+/* ------------------------------------------------------------------- prove */
+
+async function proveCommand(root: string, positionals: string[], flags: Record<string, string | boolean>): Promise<number> {
+  const scanPath = path.join(root, '.shipcheck', 'last-scan.json');
+  const result = await readJson<ScanResult>(scanPath);
+  if (!result) {
+    console.error(`No scan found at ${path.relative(process.cwd(), scanPath)}. Run \`shipcheck scan\` first.`);
+    return 2;
+  }
+  const candidates = result.proofCandidates ?? [];
+  if (candidates.length === 0) {
+    console.log(color.gray('No provable findings in the last scan (proofs only apply to tainted SAST sinks).'));
+    return 0;
+  }
+  const filters = positionals.filter((p) => !p.startsWith('-'));
+  const selected = filters.length
+    ? candidates.filter((c) => filters.some((filter) => c.findingId.startsWith(filter)))
+    : candidates;
+  if (selected.length === 0) {
+    console.error(`No proof candidates matched ${filters.join(', ')}.`);
+    return 2;
+  }
+
+  const summary = await runProofs(root, result.findings, selected, (message) => {
+    if (!flags.quiet) console.log(color.gray(`  ${message}`));
+  });
+
+  const config = await loadConfig(root);
+  const baseline = flags['no-baseline'] ? null : await loadBaseline(root);
+  applyPolicy(result.findings, config, baseline?.set ?? null, Boolean(baseline));
+  result.verdict = computeVerdict({
+    findings: result.findings,
+    config,
+    scanners: result.scanners,
+    baselineEnabled: Boolean(baseline),
+  });
+  await refreshArtifacts(root, result);
+  await persist(root, result);
+
+  console.log('');
+  console.log(`  ${color.bold('proofs')} ${summary.proven} passed · ${summary.failed} did not reproduce · ${summary.attempted} executed`);
+  console.log(`  ${color.gray('harnesses')} .shipcheck/proofs/`);
+  console.log(`  ${color.gray('verdict')} ${result.verdict.status} — ${result.verdict.headline.replace(/^(SHIP|NOT YET) — /, '')}`);
+  console.log('');
+  return summary.failed > 0 ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ report */
+
+async function reportCommand(root: string): Promise<number> {
+  const result = await readJson<ScanResult>(path.join(root, '.shipcheck', 'last-scan.json'));
+  if (!result) {
+    console.error('No scan found. Run `shipcheck scan` first.');
+    return 2;
+  }
+  await refreshArtifacts(root, result);
+  console.log(color.green('✓') + ` wrote SECURITY.md and .shipcheck/findings.md`);
+  console.log(color.gray(truncate(renderSecurity(result).split('\n')[2] ?? '', 100)));
+  return 0;
+}
+
+/* ------------------------------------------------------------------- init */
+
+async function initCommand(root: string): Promise<number> {
+  const existing = await loadConfig(root);
+  if (existing.configPath) {
+    console.log(`Config already exists: ${path.relative(process.cwd(), existing.configPath)}`);
+    return 0;
+  }
+  const config = emptyConfig(existing.project, path.join(root, 'shipcheck.config.json'));
+  config.raw = starterConfig(existing.project);
+  const file = await saveConfig(root, config);
+  await fs.mkdir(path.join(root, '.shipcheck'), { recursive: true });
+
+  const gitignorePath = path.join(root, '.gitignore');
+  try {
+    const current = await fs.readFile(gitignorePath, 'utf8').catch(() => '');
+    if (!current.includes('.shipcheck')) {
+      const suffix = `${current.endsWith('\n') || current === '' ? '' : '\n'}\n# shipcheck scan artifacts\n.shipcheck/*\n!.shipcheck/baseline.json\n`;
+      await fs.writeFile(gitignorePath, current + suffix, 'utf8');
+    }
+  } catch {
+    /* .gitignore is optional */
+  }
+
+  console.log(`
+  ${color.green('✓')} wrote ${color.cyan(displayPath(file))}
+
+  ${color.bold('Next')}
+    ${color.gray('$')} npx shipcheck            # scan + verdict
+    ${color.gray('$')} npx shipcheck serve      # dashboard at http://127.0.0.1:4173
+
+  Policy lives in ${color.cyan('shipcheck.config.json')}:
+    ${color.gray('blockOn')}      severities that turn the verdict into NOT YET
+    ${color.gray('ignore')}       accepted findings, each with a written reason
+    ${color.gray('suspectedBlocks')}  whether unproven heuristics can block (default: false)
+
+  Dropping into an existing repo? Baseline today's findings so only new
+  problems block:
+    ${color.gray('$')} npx shipcheck scan --update-baseline
+`);
+  return 0;
+}
+
+/* ----------------------------------------------------------------- policy */
+
+async function policyCommand(root: string): Promise<number> {
+  const config = await loadConfig(root);
+  console.log(`  ${color.bold('project')}  ${config.project}`);
+  console.log(`  ${color.gray('config ')}  ${config.configPath ? displayPath(config.configPath) : color.gray('none (defaults)')}`);
+  console.log(`  ${color.gray('blockOn')}  ${config.policy.blockOn.join(', ') || 'nothing'}`);
+  console.log(`  ${color.gray('minSeverity')}  ${config.policy.minSeverity}`);
+  console.log(`  ${color.gray('suspectedBlocks')}  ${config.policy.suspectedBlocks}`);
+  console.log(`  ${color.gray('ignored')}  ${config.policy.ignore.length} rule${config.policy.ignore.length === 1 ? '' : 's'}`);
+  for (const rule of config.policy.ignore) {
+    const scope = [...(rule.rules ?? []), ...(rule.paths ?? [])].join(' ') || 'everything';
+    const expiry = rule.expires ? color.yellow(`expires ${rule.expires}`) : color.green('permanent');
+    console.log(`    ${color.gray('•')} ${scope} — ${rule.reason} ${color.gray('(')}${expiry}${color.gray(')')}`);
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ serve */
+
+async function registerProject(
+  root: string,
+  store: ReturnType<typeof openStore>,
+  log: (m: string) => void,
+  force = false,
+): Promise<void> {
+  const existing = findProjectIdByPath(store, root);
+  if (existing && !force) return;
+  log(`scanning ${root}`);
+  const result = await runScan({
+    root,
+    offline: Boolean(process.env.SHIPCHECK_OFFLINE),
+    updateBaseline: false,
+    ignoreBaseline: false,
+    log: () => {},
+  });
+  recordScan(store, result);
+  log(`registered ${result.project.name}: ${result.verdict.status}`);
+}
+
+const PROJECT_MARKERS = [
+  'package.json',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lockb',
+  'Cargo.toml',
+  'go.mod',
+  'requirements.txt',
+  'pyproject.toml',
+  '.git',
+];
+
+async function looksLikeProjectDir(dir: string): Promise<boolean> {
+  for (const marker of PROJECT_MARKERS) {
+    const exists = await fs
+      .access(path.join(dir, marker))
+      .then(() => true)
+      .catch(() => false);
+    if (exists) return true;
+  }
+  return false;
+}
+
+async function serveCommand(
+  target: string,
+  flags: Record<string, string | boolean>,
+  explicitTarget: boolean,
+): Promise<number> {
+  const dataDir = flags['data-dir']
+    ? path.resolve(String(flags['data-dir']))
+    : process.env.SHIPCHECK_DATA_DIR
+      ? path.resolve(process.env.SHIPCHECK_DATA_DIR)
+      : path.join(target, '.shipcheck');
+  const store = openStore(dataDir);
+  const host = String(flags.host ?? process.env.SHIPCHECK_HOST ?? '127.0.0.1');
+  const port = Number(flags.port ?? process.env.SHIPCHECK_PORT ?? 4173);
+
+  const log = (message: string) => console.log(color.gray(`  ${message}`));
+
+  const roots = new Set<string>();
+  if (explicitTarget) roots.add(target);
+  if (typeof flags.register === 'string') {
+    const base = path.resolve(String(flags.register));
+    // `--register` means "the projects inside this folder", not the folder.
+    // This keeps a compose deployment from registering the app image itself.
+    if (await looksLikeProjectDir(base)) roots.add(base);
+    const entries = await fs.readdir(base, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const child = path.join(base, entry.name);
+      if (await looksLikeProjectDir(child)) roots.add(child);
+    }
+  }
+  if (!explicitTarget && typeof flags.register !== 'string') roots.add(target);
+
+  for (const root of roots) {
+    const stat = await fs.stat(root).catch(() => null);
+    if (!stat?.isDirectory()) {
+      log(`skip ${root} — not a directory`);
+      continue;
+    }
+    try {
+      await registerProject(root, store, log, Boolean(flags.rescan));
+    } catch (error) {
+      console.error(color.yellow(`  could not register ${root}: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
+  const { url } = await startServer({ store, host, port });
+  console.log('');
+  console.log(`  ${color.bgGreen(' shipcheck ')} ${color.bold('dashboard')}  ${color.cyan(url)}`);
+  console.log(color.gray(`  data ${dataDir}`));
+  console.log(color.gray('  local only — no telemetry, no outbound calls except OSV when scanning'));
+  console.log('');
+  await new Promise(() => {
+    /* keep the server process alive until SIGINT */
+  });
+  return 0;
+}
+
+/* ------------------------------------------------------------------- main */
+
+async function main(): Promise<number> {
+  const parsed = parseArgs(process.argv.slice(2));
+  const flags = parsed.flags;
+  if (flags.help || parsed.command === 'help') {
+    printHelp();
+    return 0;
+  }
+  if (flags.version || parsed.command === 'version') {
+    console.log(VERSION);
+    return 0;
+  }
+
+  const cwd = typeof flags.C === 'string' ? path.resolve(String(flags.C)) : process.cwd();
+  const target = parsed.positionals[0] ? path.resolve(cwd, parsed.positionals[0]) : cwd;
+
+  switch (parsed.command) {
+    case 'scan':
+      return scanCommand(target, flags);
+    case 'init':
+      return initCommand(target);
+    case 'prove': {
+      // `shipcheck prove 4f1c9a` is a finding filter, not a directory. Only treat
+      // the first positional as a target when it is an existing directory.
+      const first = parsed.positionals[0];
+      const firstIsDir = first ? Boolean((await fs.stat(path.resolve(cwd, first)).catch(() => null))?.isDirectory()) : false;
+      const proveRoot = firstIsDir && first ? path.resolve(cwd, first) : cwd;
+      const filters = firstIsDir ? parsed.positionals.slice(1) : parsed.positionals;
+      return proveCommand(proveRoot, filters, flags);
+    }
+    case 'report':
+      return reportCommand(target);
+    case 'policy':
+      return policyCommand(target);
+    case 'serve':
+    case 'dashboard':
+      return serveCommand(target, flags, Boolean(parsed.positionals[0]));
+    default:
+      console.error(`Unknown command: ${parsed.command}`);
+      printHelp();
+      return 2;
+  }
+}
+
+main()
+  .then((code) => {
+    process.exitCode = code;
+  })
+  .catch((error: unknown) => {
+    console.error('');
+    console.error(color.red('shipcheck failed:'));
+    console.error(error instanceof Error ? error.message : String(error));
+    if (process.env.SHIPCHECK_DEBUG) {
+      console.error(error instanceof Error ? error.stack : '');
+    }
+    process.exitCode = 2;
+  });
+

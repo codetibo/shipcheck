@@ -1,0 +1,12 @@
+{
+  "name": "vulnerable-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fixture with intentional vulnerabilities for shipcheck tests.",
+  "dependencies": {
+    "lodash": "4.17.20"
+  },
+  "scripts": {
+    "start": "node src/server.js"
+  }
+}

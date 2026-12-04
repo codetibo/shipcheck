@@ -1,0 +1,43 @@
+{
+  "name": "shipcheck",
+  "version": "0.1.0",
+  "description": "Self-hosted security auditing for codebases. Scan secrets, SAST and dependencies, prove what is real, and get a SHIP / NOT YET verdict.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "shipcheck": "dist/src/cli.js"
+  },
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-web.mjs",
+    "dev": "node --experimental-strip-types src/cli.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && npm run build:tests && node --test dist/tests/*.test.js",
+    "build:tests": "tsc -p tsconfig.json",
+    "start": "node dist/src/cli.js",
+    "prepublishOnly": "npm run build"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "typescript": "^5.7.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2"
+  },
+  "keywords": [
+    "security",
+    "sast",
+    "sca",
+    "secrets",
+    "appsec",
+    "snyk-alternative",
+    "self-hosted"
+  ]
+}

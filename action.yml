@@ -1,0 +1,100 @@
+name: shipcheck
+description: >-
+  Scan the repository for leaked secrets, unsafe code and vulnerable
+  dependencies, post the SHIP / NOT YET verdict on the pull request, and gate
+  the job.
+author: shipcheck contributors
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  path:
+    description: Repository path to scan.
+    required: false
+    default: "."
+  github-token:
+    description: Token used to post or update the pull request comment.
+    required: false
+    default: ${{ github.token }}
+  comment:
+    description: Post or update a pull request comment with the verdict.
+    required: false
+    default: "true"
+  fail-on-verdict:
+    description: Fail the job when the verdict is NOT YET.
+    required: false
+    default: "true"
+  offline:
+    description: Skip the OSV dependency audit explicitly.
+    required: false
+    default: "false"
+
+outputs:
+  verdict:
+    description: SHIP or NOT YET
+    value: ${{ steps.scan.outputs.verdict }}
+  blocking:
+    description: Number of blocking findings
+    value: ${{ steps.scan.outputs.blocking }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: "24"
+
+    - name: Build shipcheck when the bundled dist is absent
+      shell: bash
+      run: |
+        if [ ! -f "$GITHUB_ACTION_PATH/dist/src/cli.js" ]; then
+          cd "$GITHUB_ACTION_PATH"
+          npm ci --no-audit --no-fund
+          npm run build
+        fi
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_OFFLINE: ${{ inputs.offline }}
+      run: |
+        set +e
+        ARGS=(scan "$INPUT_PATH" --json)
+        if [ "$INPUT_OFFLINE" = "true" ]; then ARGS+=(--offline); fi
+        node "$GITHUB_ACTION_PATH/dist/src/cli.js" "${ARGS[@]}" > "${RUNNER_TEMP}/shipcheck.json"
+        echo "$?" > "${RUNNER_TEMP}/shipcheck.status"
+        set -e
+        node -e '
+          const fs = require("node:fs");
+          const temp = process.env.RUNNER_TEMP;
+          let verdict = "ERROR";
+          let blocking = "0";
+          try {
+            const report = JSON.parse(fs.readFileSync(`${temp}/shipcheck.json`, "utf8"));
+            verdict = report.verdict.status;
+            blocking = String(report.verdict.blockingCount);
+          } catch (error) {
+            console.log("shipcheck produced no report: " + error.message);
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `verdict=${verdict}\nblocking=${blocking}\n`);
+          console.log(`shipcheck verdict: ${verdict} (${blocking} blocking findings)`);
+        '
+
+    - name: Comment on pull request
+      if: always() && inputs.comment == 'true'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        SCAN_JSON: ${{ runner.temp }}/shipcheck.json
+      run: node "$GITHUB_ACTION_PATH/scripts/pr-comment.mjs"
+
+    - name: Enforce verdict
+      if: always() && inputs.fail-on-verdict == 'true' && steps.scan.outputs.verdict != 'SHIP'
+      shell: bash
+      run: |
+        echo "shipcheck blocked this job: ${{ steps.scan.outputs.verdict }}"
+        exit 1
