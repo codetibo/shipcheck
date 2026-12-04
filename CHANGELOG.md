@@ -13,7 +13,8 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 
 - **Release workflow** — the `release` workflow runs the tests, moves these notes
   into a dated section, bumps `package.json`, tags `vX.Y.Z` and publishes the
-  GitHub release. Marketplace publication stays a manual checkbox.
+  GitHub release. `dry_run: true` exercises the whole path and stops before any
+  git write. Marketplace publication stays a manual checkbox.
 
 ### Changed
 

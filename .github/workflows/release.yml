@@ -12,6 +12,11 @@ on:
         description: "Version to release: x.y.z, or patch / minor / major"
         required: true
         default: "minor"
+      dry_run:
+        description: "Test and prepare the release, then stop without committing, tagging or publishing"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -44,7 +49,35 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: node scripts/release.mjs "$VERSION" --notes-file "${RUNNER_TEMP}/notes.md"
 
+      - name: Show what would be released
+        if: inputs.dry_run
+        shell: bash
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+        run: |
+          echo "DRY RUN — v${VERSION} prepared, nothing committed, tagged or published"
+          echo ''
+          echo '--- diff ---'
+          git --no-pager diff --stat
+          git --no-pager diff -- CHANGELOG.md package.json | head -60
+          echo ''
+          echo '--- release notes ---'
+          cat "${RUNNER_TEMP}/notes.md"
+          {
+            echo "### Dry run: ${TAG}"
+            echo ''
+            echo 'Nothing committed, tagged or published.'
+            echo ''
+            echo '```'
+            git --no-pager diff --stat
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Explicitly `== false` rather than `!inputs.dry_run`: a missing or renamed
+      # input then skips the release instead of shipping one by accident.
       - name: Commit, tag and push
+        if: inputs.dry_run == false
         shell: bash
         env:
           VERSION: ${{ steps.prepare.outputs.version }}
@@ -57,6 +90,7 @@ jobs:
           git push origin HEAD:main --follow-tags
 
       - name: Publish the GitHub release
+        if: inputs.dry_run == false
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

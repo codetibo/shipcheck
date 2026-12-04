@@ -310,8 +310,10 @@ and the dashboard together.
 
 Cutting one is the **release** workflow: it runs the tests, moves the
 `Unreleased` notes into a dated section, bumps `package.json`, tags `vX.Y.Z` and
-publishes the GitHub release. Publishing to the Marketplace is still the manual
-checkbox described above.
+publishes the GitHub release. Dispatch it with `dry_run: true` to run the tests
+and print the changelog diff and the release notes without committing, tagging or
+publishing anything. Publishing to the Marketplace is still the manual checkbox
+described above.
 
 ## CLI reference
 
