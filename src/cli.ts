@@ -10,7 +10,7 @@ import {
   runScan,
 } from './scan/index.js';
 import { applyPolicy, computeVerdict } from './verdict.js';
-import { renderSecurity } from './report/markdown.js';
+import { renderSecurity, securityReportDrift } from './report/markdown.js';
 import {
   findProjectIdByPath,
   openStore,
@@ -70,6 +70,7 @@ function printHelp(): void {
     shipcheck scan [dir]             same, explicit
     shipcheck prove [id|--all]       run proof harnesses for findings
     shipcheck report [dir]           regenerate SECURITY.md + .shipcheck/findings.md
+    shipcheck report --check         fail when the committed SECURITY.md is stale
     shipcheck init [dir]             write shipcheck.config.json
     shipcheck policy [dir]           print the effective policy
     shipcheck serve [dir]            local dashboard (default 127.0.0.1:4173)
@@ -88,6 +89,11 @@ function printHelp(): void {
     --no-baseline       ignore an existing baseline for this run
     --quiet             verdict only
     -C <dir>            run against another directory
+
+  ${color.bold('Report options')}
+    --check             compare the committed SECURITY.md with a fresh render
+    --from <file>       scan JSON to render from (default .shipcheck/last-scan.json)
+    --against <file>    report file to compare (default SECURITY.md)
 
   ${color.bold('Serve options')}
     --port <n>          default 4173
@@ -265,16 +271,50 @@ async function proveCommand(root: string, positionals: string[], flags: Record<s
 
 /* ------------------------------------------------------------------ report */
 
-async function reportCommand(root: string): Promise<number> {
-  const result = await readJson<ScanResult>(path.join(root, '.shipcheck', 'last-scan.json'));
+async function reportCommand(root: string, flags: Record<string, string | boolean>): Promise<number> {
+  const from = typeof flags.from === 'string'
+    ? path.resolve(process.cwd(), flags.from)
+    : path.join(root, '.shipcheck', 'last-scan.json');
+  const result = await readJson<ScanResult>(from);
   if (!result) {
-    console.error('No scan found. Run `shipcheck scan` first.');
+    console.error(`No scan found at ${displayPath(from)}. Run \`shipcheck scan\` first.`);
     return 2;
   }
-  await refreshArtifacts(root, result);
-  console.log(color.green('✓') + ` wrote SECURITY.md and .shipcheck/findings.md`);
-  console.log(color.gray(truncate(renderSecurity(result).split('\n')[2] ?? '', 100)));
-  return 0;
+
+  if (!flags.check) {
+    await refreshArtifacts(root, result);
+    console.log(color.green('✓') + ` wrote SECURITY.md and .shipcheck/findings.md`);
+    console.log(color.gray(truncate(renderSecurity(result).split('\n')[2] ?? '', 100)));
+    return 0;
+  }
+
+  const against = typeof flags.against === 'string'
+    ? path.resolve(process.cwd(), flags.against)
+    : path.join(root, 'SECURITY.md');
+  const committed = await fs.readFile(against, 'utf8').catch(() => null);
+  if (committed === null) {
+    console.log(color.gray(`${displayPath(against)} is not committed; nothing to compare.`));
+    return 0;
+  }
+
+  const drift = securityReportDrift(committed, result);
+  if (drift.differences === 0) {
+    console.log(color.green('✓') + ` ${displayPath(against)} matches the latest scan`);
+    return 0;
+  }
+
+  console.log(
+    color.red('✗') +
+      ` ${displayPath(against)} is stale — ${plural(drift.differences, 'line')} differ${drift.differences === 1 ? 's' : ''} from a fresh render`,
+  );
+  for (const detail of drift.details) console.log(`  ${color.gray(detail.replace(/\n/g, '\n  '))}`);
+  if (drift.differences > drift.details.length) {
+    console.log(color.gray(`  …and ${drift.differences - drift.details.length} more.`));
+  }
+  console.log('');
+  console.log(`  Refresh and commit it:`);
+  console.log(color.gray(`    npx shipcheck scan && git add ${displayPath(against)}`));
+  return 1;
 }
 
 /* ------------------------------------------------------------------- init */
@@ -473,7 +513,7 @@ async function main(): Promise<number> {
       return proveCommand(proveRoot, filters, flags);
     }
     case 'report':
-      return reportCommand(target);
+      return reportCommand(target, flags);
     case 'policy':
       return policyCommand(target);
     case 'serve':

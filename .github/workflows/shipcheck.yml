@@ -1,0 +1,42 @@
+name: shipcheck
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write # the verdict comment; drop this to run comment-free
+
+concurrency:
+  group: shipcheck-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: security gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # History scanning needs the commits, not just the working tree, to
+          # find credentials that were committed and later removed.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Build
+        run: npm run build
+
+      - name: Scan
+        uses: ./
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          comment: true
+          fail-on-verdict: true
+          check-report: true

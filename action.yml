@@ -29,6 +29,12 @@ inputs:
     description: Skip the OSV dependency audit explicitly.
     required: false
     default: "false"
+  check-report:
+    description: >-
+      Fail the job when the committed SECURITY.md does not match a fresh scan.
+      Skipped when SECURITY.md is not committed.
+    required: false
+    default: "true"
 
 outputs:
   verdict:
@@ -83,6 +89,25 @@ runs:
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `verdict=${verdict}\nblocking=${blocking}\n`);
           console.log(`shipcheck verdict: ${verdict} (${blocking} blocking findings)`);
         '
+
+    # The scan above rewrote SECURITY.md in the working tree, so the comparison
+    # has to use the version from the commit that is being built.
+    - name: Check the committed report
+      if: inputs.check-report == 'true'
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        SCAN_JSON: ${{ runner.temp }}/shipcheck.json
+      run: |
+        committed="${RUNNER_TEMP}/shipcheck-head.md"
+        rm -f "$committed"
+        root="$(git -C "$INPUT_PATH" rev-parse --show-toplevel 2>/dev/null || echo "$INPUT_PATH")"
+        relative="$(node -e 'const p = require("node:path"); process.stdout.write(p.relative(process.argv[1], p.resolve(process.argv[2], "SECURITY.md")).split(p.sep).join("/"))' "$root" "$INPUT_PATH")"
+        if ! git -C "$root" show "HEAD:${relative}" > "$committed" 2>/dev/null; then
+          echo "shipcheck: ${relative} is not committed; skipping the report check."
+          exit 0
+        fi
+        node "$GITHUB_ACTION_PATH/dist/src/cli.js" report "$INPUT_PATH" --check --from "$SCAN_JSON" --against "$committed"
 
     - name: Comment on pull request
       if: always() && inputs.comment == 'true'

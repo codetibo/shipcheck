@@ -319,6 +319,7 @@ const BOOLEAN_FLAGS = new Set([
   'no-iac',
   'all',
   'open',
+  'check',
 ]);
 
 export function parseArgs(argv: string[]): ParsedArgs {

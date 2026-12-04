@@ -207,11 +207,18 @@ export function renderSecurity(result: ScanResult): string {
   lines.push('');
   lines.push('## Review');
   lines.push('');
-  lines.push('- Full evidence and fixes: [`.shipcheck/findings.md`](.shipcheck/findings.md)');
-  lines.push('- Machine-readable result: [`.shipcheck/last-scan.json`](.shipcheck/last-scan.json)');
-  lines.push('- Proof harnesses: [`.shipcheck/proofs/`](.shipcheck/proofs)');
+  // .shipcheck/ is gitignored by `shipcheck init`, so linking into it here would
+  // be a dead link on the repository page. Show the paths as text instead.
+  lines.push('- Full evidence and fixes: `.shipcheck/findings.md`');
+  lines.push('- Machine-readable result: `.shipcheck/last-scan.json`');
+  lines.push('- Proof harnesses: `.shipcheck/proofs/`');
   const policyFile = result.configPath ?? 'shipcheck.config.json';
   lines.push(`- Policy: [\`${policyFile}\`](${policyFile})`);
+  lines.push('');
+  lines.push(
+    '_The `.shipcheck/` artifacts are written by `shipcheck scan` and are gitignored by default, ' +
+      'so they exist only on the machine that ran it. Run the scan to regenerate them._',
+  );
   lines.push('');
   lines.push(
     '_Findings marked proven have been executed. Confirmed findings come from static evidence. ' +
@@ -219,6 +226,65 @@ export function renderSecurity(result: ScanResult): string {
   );
   lines.push('');
   return `${lines.join('\n').replace(/\n{3,}/g, '\n\n')}\n`;
+}
+
+/**
+ * A report records the run that produced it, and some of that is checkout
+ * metadata rather than security state: the scan id, the finish time, and the
+ * scanner details ("36 files scanned", "2 commits scanned") move on every commit
+ * and every new file. Drift compares what the report claims about the repository
+ * — verdict, counts, blocking reasons, scanner statuses — not how many files the
+ * run happened to walk, so those are masked out first.
+ */
+export function normalizeSecurityReport(text: string): string {
+  return text
+    .replace(/\r\n/g, '\n')
+    .replace(/^Last scan .*$/m, 'Last scan <scan id> on <finished at>.')
+    .replace(
+      /^\| (secrets|sast|iac|sca) \| (\w+) \|.*\| (\d+) \|$/gm,
+      '| $1 | $2 | <run detail> | $3 |',
+    )
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export interface ReportDrift {
+  /** Number of differing lines between the committed report and a fresh render. */
+  differences: number;
+  /** Human-readable differences, capped so a rewrite does not flood the log. */
+  details: string[];
+}
+
+/** Compare a committed SECURITY.md against the report a fresh scan would write. */
+export function securityReportDrift(
+  committed: string,
+  fresh: ScanResult,
+  maxDetails = 8,
+): ReportDrift {
+  const expected = normalizeSecurityReport(renderSecurity(fresh)).split('\n');
+  const actual = normalizeSecurityReport(committed).split('\n');
+  const details: string[] = [];
+  let differences = 0;
+  const total = Math.max(expected.length, actual.length);
+
+  for (let index = 0; index < total; index++) {
+    if (expected[index] === actual[index]) continue;
+    differences += 1;
+    if (details.length >= maxDetails) continue;
+    const line = index + 1;
+    if (actual[index] === undefined) {
+      details.push(`line ${line}: missing ${JSON.stringify(expected[index])}`);
+    } else if (expected[index] === undefined) {
+      details.push(`line ${line}: unexpected ${JSON.stringify(actual[index])}`);
+    } else {
+      details.push(
+        `line ${line}:\n    committed ${JSON.stringify(actual[index])}\n    fresh scan ${JSON.stringify(expected[index])}`,
+      );
+    }
+  }
+
+  return { differences, details };
 }
 
 export async function writeArtifacts(root: string, result: ScanResult): Promise<void> {

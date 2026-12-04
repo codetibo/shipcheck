@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { emptyConfig } from '../src/config.js';
+import { securityReportDrift } from '../src/report/markdown.js';
 import { saveBaseline, runScan } from '../src/scan/index.js';
 import { scanSca } from '../src/scan/sca.js';
 import { startServer } from '../src/server/server.js';
@@ -699,4 +700,48 @@ test('PR comment script posts once and updates the sticky comment', async () => 
   } finally {
     server.close();
   }
+});
+
+test('the committed report check ignores run metadata and catches real drift', async () => {
+  const root = await copyFixture();
+  const result = await scan(root);
+  const committed = await fs.readFile(path.join(root, 'SECURITY.md'), 'utf8');
+
+  const current = securityReportDrift(committed, result);
+  assert.equal(current.differences, 0, `a fresh scan should match its own report: ${current.details.join('; ')}`);
+
+  const later = { ...result, id: '20990101000000-ffffffff', finishedAt: '2099-01-01T00:00:00.000Z' };
+  assert.equal(
+    securityReportDrift(committed, later).differences,
+    0,
+    'the scan id and finish time change on every run and must not count as drift',
+  );
+
+  const busier = {
+    ...result,
+    scanners: result.scanners.map((scanner) =>
+      scanner.name === 'secrets'
+        ? { ...scanner, detail: '999 files scanned for credentials; 999 commits scanned for historical credentials' }
+        : scanner,
+    ),
+  };
+  assert.equal(
+    securityReportDrift(committed, busier).differences,
+    0,
+    'file and commit counts change with every commit and must not count as drift',
+  );
+
+  const broken = {
+    ...result,
+    scanners: result.scanners.map((scanner) =>
+      scanner.name === 'sca' ? { ...scanner, status: 'error' as const } : scanner,
+    ),
+  };
+  assert.ok(securityReportDrift(committed, broken).differences >= 1, 'a scanner that stops working is drift');
+
+  const stale = committed.replace('> **NOT YET**', '> **SHIP**');
+  assert.notEqual(stale, committed, 'fixture verdict should be NOT YET');
+  const drift = securityReportDrift(stale, result);
+  assert.ok(drift.differences >= 1, 'a changed verdict must count as drift');
+  assert.match(drift.details.join('\n'), /line \d+/);
 });

@@ -254,6 +254,10 @@ Environment variables: `SHIPCHECK_DATA_DIR`, `SHIPCHECK_HOST`,
 Exit `1` fails the job when the verdict is NOT YET. `--offline` is available for
 air-gapped runners, and `scan.osvApiUrl` can point at an OSV mirror.
 
+This repo gates its own pull requests with the bundled
+[`.github/workflows/shipcheck.yml`](.github/workflows/shipcheck.yml): full
+history on checkout, the action below, and the report freshness check.
+
 ---
 
 ## GitHub Action
@@ -280,7 +284,17 @@ jobs:
 The action scans the checked-out repo, posts **one sticky comment** on the PR
 (updated on every push instead of spamming new ones), writes a job summary, and
 fails the job when the verdict is NOT YET. Inputs: `path`, `github-token`,
-`comment`, `fail-on-verdict`, `offline`. Outputs: `verdict`, `blocking`.
+`comment`, `fail-on-verdict`, `offline`, `check-report`. Outputs: `verdict`,
+`blocking`.
+
+`check-report` (on by default) re-renders `SECURITY.md` from the scan and fails
+the job when the committed copy differs, so the report on the repository page
+cannot quietly drift away from the code. Repos that do not commit `SECURITY.md`
+are skipped rather than failed. The same check works locally:
+
+```bash
+npx shipcheck scan && npx shipcheck report --check
+```
 
 A fork PR runs with a read-only token; the action then logs a warning and skips
 the comment instead of failing the build. History scanning only sees the refs
@@ -293,6 +307,7 @@ credentials.
 shipcheck [scan] [dir]        scan + verdict (default command)
 shipcheck prove [id|--all]    run proof harnesses
 shipcheck report [dir]        regenerate SECURITY.md + findings.md
+shipcheck report --check      fail when the committed report is stale
 shipcheck init [dir]          write shipcheck.config.json
 shipcheck policy [dir]        print the effective policy
 shipcheck serve [dir]         dashboard
