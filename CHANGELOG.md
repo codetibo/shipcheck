@@ -9,6 +9,8 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-04
+
 ### Added
 
 - **Release workflow** — the `release` workflow runs the tests, moves these notes
@@ -69,5 +71,6 @@ First public release.
 - Scanner failures block unless `--offline` is passed, so a broken audit cannot
   look green.
 
-[Unreleased]: https://github.com/codetibo/shipcheck/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/codetibo/shipcheck/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/codetibo/shipcheck/releases/tag/v0.1.1
 [0.1.0]: https://github.com/codetibo/shipcheck/releases/tag/v0.1.0
