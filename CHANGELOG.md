@@ -9,6 +9,12 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 
 ## [Unreleased]
 
+### Fixed
+
+- The action is named `shipcheck security gate`. The Marketplace refuses an
+  action whose name matches a GitHub user or organisation, and an unrelated
+  account owns the `shipcheck` login.
+
 ## [0.1.1] — 2026-12-04
 
 ### Added

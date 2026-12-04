@@ -1,4 +1,6 @@
-name: shipcheck
+# The name must be unique on the Marketplace: a plain "shipcheck" is rejected
+# because an unrelated GitHub user owns that login.
+name: shipcheck security gate
 description: >-
   Scan for leaked secrets, unsafe code and vulnerable dependencies, then gate
   the PR on a proven SHIP / NOT YET verdict.
