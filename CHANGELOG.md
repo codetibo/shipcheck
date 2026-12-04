@@ -17,8 +17,8 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 
 ### Changed
 
-- The built `dist/` is committed, so the published action starts scanning
-  immediately instead of running `npm ci` and `npm run build` on every job.
+- The built `dist/` is committed, so the published action scans without
+  compiling anything; it still installs its single runtime dependency.
 
 ## [0.1.0] — 2026-12-04
 

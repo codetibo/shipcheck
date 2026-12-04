@@ -368,9 +368,10 @@ npm test              # fixture repo + proofs + OSV mock + dashboard API
 node dist/src/cli.js scan tests/fixtures/vulnerable-app --offline
 ```
 
-`dist/` is committed, so the published action runs it as-is instead of building
-on every job. Run `npm run build` and commit the output with any source change;
-the CI gate fails when the committed build is stale.
+`dist/` is committed, so the published action runs it as-is and only installs
+its one runtime dependency (`typescript`, for the SAST scanner) instead of
+compiling on every job. Run `npm run build` and commit the output with any source
+change; the CI gate fails when the committed build is stale.
 
 Layout:
 

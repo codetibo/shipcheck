@@ -51,13 +51,20 @@ runs:
       with:
         node-version: "24"
 
-    - name: Build shipcheck when the bundled dist is absent
+    # dist/ is committed, so consuming the action does not compile anything. Its
+    # one runtime dependency still has to be present: the SAST scanner uses the
+    # TypeScript compiler API. A source checkout without dist falls back to a build.
+    - name: Prepare shipcheck
       shell: bash
       run: |
-        if [ ! -f "$GITHUB_ACTION_PATH/dist/src/cli.js" ]; then
-          cd "$GITHUB_ACTION_PATH"
-          npm ci --no-audit --no-fund
-          npm run build
+        cd "$GITHUB_ACTION_PATH"
+        if [ ! -d node_modules/typescript ]; then
+          if [ -f dist/src/cli.js ]; then
+            npm ci --omit=dev --no-audit --no-fund
+          else
+            npm ci --no-audit --no-fund
+            npm run build
+          fi
         fi
 
     - name: Scan
