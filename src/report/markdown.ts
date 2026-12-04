@@ -210,7 +210,8 @@ export function renderSecurity(result: ScanResult): string {
   lines.push('- Full evidence and fixes: [`.shipcheck/findings.md`](.shipcheck/findings.md)');
   lines.push('- Machine-readable result: [`.shipcheck/last-scan.json`](.shipcheck/last-scan.json)');
   lines.push('- Proof harnesses: [`.shipcheck/proofs/`](.shipcheck/proofs)');
-  lines.push('- Policy: [`shipcheck.config.json`](shipcheck.config.json)');
+  const policyFile = result.configPath ?? 'shipcheck.config.json';
+  lines.push(`- Policy: [\`${policyFile}\`](${policyFile})`);
   lines.push('');
   lines.push(
     '_Findings marked proven have been executed. Confirmed findings come from static evidence. ' +
