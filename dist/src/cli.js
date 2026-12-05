@@ -4,12 +4,12 @@ import path from 'node:path';
 import process from 'node:process';
 import { loadConfig, saveConfig, starterConfig, emptyConfig } from './config.js';
 import { runProofs } from './prove.js';
-import { loadBaseline, refreshArtifacts, runScan, } from './scan/index.js';
+import { loadBaseline, readScanArtifact, refreshArtifacts, runScan, } from './scan/index.js';
 import { applyPolicy, computeVerdict } from './verdict.js';
 import { renderSecurity, securityReportDrift } from './report/markdown.js';
 import { findProjectIdByPath, openStore, recordScan, } from './store/db.js';
 import { startServer } from './server/server.js';
-import { color, parseArgs, plural, readJson, SEVERITY_COLOR, severityBar, truncate, } from './util.js';
+import { color, parseArgs, plural, SEVERITY_COLOR, severityBar, truncate, } from './util.js';
 const VERSION = '0.1.0';
 const SEVERITY_LABEL = {
     critical: 'CRITICAL',
@@ -194,7 +194,7 @@ async function scanCommand(root, flags) {
 /* ------------------------------------------------------------------- prove */
 async function proveCommand(root, positionals, flags) {
     const scanPath = path.join(root, '.shipcheck', 'last-scan.json');
-    const result = await readJson(scanPath);
+    const result = await readScanArtifact(scanPath);
     if (!result) {
         console.error(`No scan found at ${path.relative(process.cwd(), scanPath)}. Run \`shipcheck scan\` first.`);
         return 2;
@@ -239,7 +239,7 @@ async function reportCommand(root, flags) {
     const from = typeof flags.from === 'string'
         ? path.resolve(process.cwd(), flags.from)
         : path.join(root, '.shipcheck', 'last-scan.json');
-    const result = await readJson(from);
+    const result = await readScanArtifact(from);
     if (!result) {
         console.error(`No scan found at ${displayPath(from)}. Run \`shipcheck scan\` first.`);
         return 2;
@@ -374,14 +374,21 @@ async function looksLikeProjectDir(dir) {
     return false;
 }
 async function serveCommand(target, flags, explicitTarget) {
+    const host = String(flags.host ?? process.env.SHIPCHECK_HOST ?? '127.0.0.1');
+    const rawPort = flags.port ?? process.env.SHIPCHECK_PORT ?? 4173;
+    const port = Number(rawPort);
+    // A port with no value used to become 1 and a non-number became NaN; both
+    // surfaced later as an unrelated listen failure.
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+        console.error(`${color.red('✗')} --port must be an integer between 0 and 65535, got ${JSON.stringify(rawPort)}`);
+        return 2;
+    }
     const dataDir = flags['data-dir']
         ? path.resolve(String(flags['data-dir']))
         : process.env.SHIPCHECK_DATA_DIR
             ? path.resolve(process.env.SHIPCHECK_DATA_DIR)
             : path.join(target, '.shipcheck');
     const store = openStore(dataDir);
-    const host = String(flags.host ?? process.env.SHIPCHECK_HOST ?? '127.0.0.1');
-    const port = Number(flags.port ?? process.env.SHIPCHECK_PORT ?? 4173);
     const log = (message) => console.log(color.gray(`  ${message}`));
     const roots = new Set();
     if (explicitTarget)
@@ -438,6 +445,12 @@ async function main() {
     if (flags.version || parsed.command === 'version') {
         console.log(VERSION);
         return 0;
+    }
+    if (parsed.errors.length > 0) {
+        for (const problem of parsed.errors)
+            console.error(`${color.red('✗')} ${problem}`);
+        console.error(color.gray('  run `shipcheck --help` for usage'));
+        return 2;
     }
     const cwd = typeof flags.C === 'string' ? path.resolve(String(flags.C)) : process.cwd();
     const target = parsed.positionals[0] ? path.resolve(cwd, parsed.positionals[0]) : cwd;

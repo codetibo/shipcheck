@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { ScanResult, VerdictStatus } from '../types.js';
+import { asProjectId, asScanId } from '../types.js';
+import type { ProjectId, ScanId, ScanResult, VerdictStatus } from '../types.js';
 import { fingerprint } from '../util.js';
 
 export interface Store {
@@ -10,7 +11,7 @@ export interface Store {
 }
 
 export interface ProjectSummary {
-  id: string;
+  id: ProjectId;
   name: string;
   path: string;
   updatedAt: string | null;
@@ -43,8 +44,8 @@ CREATE TABLE IF NOT EXISTS scans (
 CREATE INDEX IF NOT EXISTS scans_by_project ON scans (project_id, started_at DESC);
 `;
 
-export function projectId(projectPath: string): string {
-  return fingerprint(['project', path.resolve(projectPath)]);
+export function projectId(projectPath: string): ProjectId {
+  return asProjectId(fingerprint(['project', path.resolve(projectPath)]));
 }
 
 export function openStore(dataDir: string): Store {
@@ -82,46 +83,133 @@ export function recordScan(store: Store, result: ScanResult): void {
     );
 }
 
+/* ------------------------------------------------------------- row readers */
+
+/**
+ * `node:sqlite` returns whatever is in the file, so every column is read
+ * through an explicit type check. A renamed or retyped column then fails here,
+ * loudly, instead of arriving as `undefined` and rendering as "0 blocking" in
+ * the dashboard.
+ */
+type Row = Record<string, unknown>;
+
+function asRow(value: unknown, table: string): Row {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`database returned a non-object row from ${table}`);
+  }
+  return value as Row;
+}
+
+function describe(value: unknown): string {
+  return value === null ? 'null' : Array.isArray(value) ? 'an array' : typeof value;
+}
+
+function readText(row: Row, column: string, table: string): string {
+  const value = row[column];
+  if (typeof value !== 'string') {
+    throw new Error(`database schema mismatch: ${table}.${column} is ${describe(value)}, expected text`);
+  }
+  return value;
+}
+
+function readInteger(row: Row, column: string, table: string): number {
+  const value = row[column];
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  throw new Error(`database schema mismatch: ${table}.${column} is ${describe(value)}, expected a number`);
+}
+
+function readVerdictStatus(row: Row, column: string, table: string): VerdictStatus {
+  const value = readText(row, column, table);
+  if (value !== 'SHIP' && value !== 'NOT YET') {
+    throw new Error(
+      `database schema mismatch: ${table}.${column} is ${JSON.stringify(value)}, expected SHIP or NOT YET`,
+    );
+  }
+  return value;
+}
+
 interface ProjectRow {
-  id: string;
+  id: ProjectId;
   name: string;
   path: string;
   updated_at: string;
 }
 
-interface ScanRow {
-  id: string;
+function toProject(row: Row): ProjectRow {
+  return {
+    id: asProjectId(readText(row, 'id', 'projects')),
+    name: readText(row, 'name', 'projects'),
+    path: readText(row, 'path', 'projects'),
+    updated_at: readText(row, 'updated_at', 'projects'),
+  };
+}
+
+interface ScanSummaryRow {
+  id: ScanId;
   started_at: string;
   finished_at: string;
-  status: string;
+  status: VerdictStatus;
   blocking: number;
   total: number;
   score: number;
   duration_ms: number;
+}
+
+interface ScanRow extends ScanSummaryRow {
   report: string;
 }
 
+function toScanSummary(row: Row): ScanSummaryRow {
+  return {
+    id: asScanId(readText(row, 'id', 'scans')),
+    started_at: readText(row, 'started_at', 'scans'),
+    finished_at: readText(row, 'finished_at', 'scans'),
+    status: readVerdictStatus(row, 'status', 'scans'),
+    blocking: readInteger(row, 'blocking', 'scans'),
+    total: readInteger(row, 'total', 'scans'),
+    score: readInteger(row, 'score', 'scans'),
+    duration_ms: readInteger(row, 'duration_ms', 'scans'),
+  };
+}
+
+function toScanRow(row: Row): ScanRow {
+  return { ...toScanSummary(row), report: readText(row, 'report', 'scans') };
+}
+
+function parseReport(text: string): ScanResult {
+  try {
+    return JSON.parse(text) as ScanResult;
+  } catch (error) {
+    throw new Error(
+      `stored scan report is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 export function listProjects(store: Store): ProjectSummary[] {
-  const projects = store.db.prepare('SELECT * FROM projects ORDER BY updated_at DESC').all() as unknown as ProjectRow[];
+  const projects = store.db
+    .prepare('SELECT * FROM projects ORDER BY updated_at DESC')
+    .all()
+    .map((row) => toProject(asRow(row, 'projects')));
+  const latestStatement = store.db.prepare(
+    'SELECT id, started_at, finished_at, status, blocking, total, score, duration_ms FROM scans WHERE project_id = ? ORDER BY started_at DESC LIMIT 1',
+  );
+  const countStatement = store.db.prepare('SELECT COUNT(*) AS n FROM scans WHERE project_id = ?');
   return projects.map((project) => {
-    const latest = store.db
-      .prepare(
-        'SELECT id, started_at, finished_at, status, blocking, total, score, duration_ms FROM scans WHERE project_id = ? ORDER BY started_at DESC LIMIT 1',
-      )
-      .get(project.id) as unknown as Omit<ScanRow, 'report'> | undefined;
-    const count = store.db
-      .prepare('SELECT COUNT(*) AS n FROM scans WHERE project_id = ?')
-      .get(project.id) as unknown as { n: number } | undefined;
+    const latestRow = latestStatement.get(project.id);
+    const latest = latestRow === undefined ? null : toScanSummary(asRow(latestRow, 'scans'));
+    const countRow = countStatement.get(project.id);
+    const scans = countRow === undefined ? 0 : readInteger(asRow(countRow, 'scans'), 'n', 'scans');
     return {
       id: project.id,
       name: project.name,
       path: project.path,
       updatedAt: latest?.finished_at ?? null,
-      scans: Number(count?.n ?? 0),
-      verdict: (latest?.status as VerdictStatus | undefined) ?? null,
-      blocking: Number(latest?.blocking ?? 0),
-      total: Number(latest?.total ?? 0),
-      score: latest ? Number(latest.score) : null,
+      scans,
+      verdict: latest?.status ?? null,
+      blocking: latest?.blocking ?? 0,
+      total: latest?.total ?? 0,
+      score: latest?.score ?? null,
     };
   });
 }
@@ -140,15 +228,16 @@ export interface ProjectDetail {
   }>;
 }
 
-export function getProject(store: Store, id: string): ProjectDetail | null {
+export function getProject(store: Store, id: ProjectId): ProjectDetail | null {
   const project = listProjects(store).find((p) => p.id === id);
   if (!project) return null;
   const rows = store.db
     .prepare(
-      'SELECT id, started_at, finished_at, status, blocking, total, score, report FROM scans WHERE project_id = ? ORDER BY started_at DESC LIMIT 30',
+      'SELECT id, started_at, finished_at, status, blocking, total, score, duration_ms, report FROM scans WHERE project_id = ? ORDER BY started_at DESC LIMIT 30',
     )
-    .all(id) as unknown as ScanRow[];
-  const latest = rows[0] ? (JSON.parse(rows[0].report) as ScanResult) : null;
+    .all(id)
+    .map((row) => toScanRow(asRow(row, 'scans')));
+  const latest = rows[0] ? parseReport(rows[0].report) : null;
   return {
     project,
     latest,
@@ -156,20 +245,18 @@ export function getProject(store: Store, id: string): ProjectDetail | null {
       id: row.id,
       startedAt: row.started_at,
       finishedAt: row.finished_at,
-      status: row.status as VerdictStatus,
-      blocking: Number(row.blocking),
-      total: Number(row.total),
-      score: Number(row.score),
+      status: row.status,
+      blocking: row.blocking,
+      total: row.total,
+      score: row.score,
     })),
   };
 }
 
-export function getScan(store: Store, scanId: string): ScanResult | null {
-  const row = store.db
-    .prepare('SELECT report FROM scans WHERE id = ?')
-    .get(scanId) as unknown as { report: string } | undefined;
-  if (!row) return null;
-  return JSON.parse(row.report) as ScanResult;
+export function getScan(store: Store, scanId: ScanId): ScanResult | null {
+  const row = store.db.prepare('SELECT report FROM scans WHERE id = ?').get(scanId);
+  if (row === undefined) return null;
+  return parseReport(readText(asRow(row, 'scans'), 'report', 'scans'));
 }
 
 export interface DashboardSummary {
@@ -183,10 +270,11 @@ export interface DashboardSummary {
 
 export function dashboardSummary(store: Store): DashboardSummary {
   const projects = listProjects(store);
-  const scans = store.db.prepare('SELECT COUNT(*) AS n FROM scans').get() as unknown as { n: number };
+  const row = store.db.prepare('SELECT COUNT(*) AS n FROM scans').get();
+  const scans = row === undefined ? 0 : readInteger(asRow(row, 'scans'), 'n', 'scans');
   return {
     projects: projects.length,
-    scans: Number(scans?.n ?? 0),
+    scans,
     blocking: projects.reduce((total, p) => total + p.blocking, 0),
     findings: projects.reduce((total, p) => total + p.total, 0),
     ship: projects.filter((p) => p.verdict === 'SHIP').length,
@@ -194,9 +282,8 @@ export function dashboardSummary(store: Store): DashboardSummary {
   };
 }
 
-export function findProjectIdByPath(store: Store, projectPath: string): string | null {
-  const row = store.db
-    .prepare('SELECT id FROM projects WHERE path = ?')
-    .get(path.resolve(projectPath)) as unknown as { id: string } | undefined;
-  return row?.id ?? null;
+export function findProjectIdByPath(store: Store, projectPath: string): ProjectId | null {
+  const row = store.db.prepare('SELECT id FROM projects WHERE path = ?').get(path.resolve(projectPath));
+  if (row === undefined) return null;
+  return asProjectId(readText(asRow(row, 'projects'), 'id', 'projects'));
 }

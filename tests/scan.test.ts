@@ -11,6 +11,7 @@ import { saveBaseline, runScan } from '../src/scan/index.js';
 import { scanSca } from '../src/scan/sca.js';
 import { startServer } from '../src/server/server.js';
 import { openStore, recordScan } from '../src/store/db.js';
+import { asScanId } from '../src/types.js';
 import type { ScanContext, ScanResult } from '../src/types.js';
 import { scanConfigDefaults } from '../src/util.js';
 
@@ -125,6 +126,49 @@ test('ignores with a reason remove findings from the verdict, and expiry restore
   assert.equal(sqlAgain?.ignored, null, 'expired ignores must not apply');
   assert.equal(sqlAgain?.blocking, true);
   assert.ok(stale.verdict.policy.expiredIgnores >= 1);
+});
+
+test('a malformed config file fails the scan instead of silently resetting policy', async () => {
+  const root = await copyFixture();
+  await fs.writeFile(
+    path.join(root, 'shipcheck.config.json'),
+    '{"version":1,"policy":{"blockOn":["critical"],}}\n',
+  );
+  await assert.rejects(
+    scan(root),
+    /shipcheck\.config\.json: is not valid JSON/,
+    'a syntax error must name the file, not fall back to defaults',
+  );
+
+  // A value of the wrong type is still ignored key by key, not fatal.
+  await fs.writeFile(
+    path.join(root, 'shipcheck.config.json'),
+    JSON.stringify({ version: 1, policy: { ignore: 'nope' } }),
+  );
+  const result = await scan(root, { writeReport: false });
+  assert.equal(result.verdict.policy.ignoreCount, 0);
+  assert.deepEqual(result.verdict.policy.blockOn, ['critical', 'high']);
+});
+
+test('a value flag with no value is a usage error, not the string "true"', async () => {
+  const cli = path.resolve('dist/src/cli.js');
+  const run = (args: string[]) =>
+    new Promise<{ status: number; stderr: string }>((resolve) => {
+      const child = spawn(process.execPath, [cli, ...args]);
+      let stderr = '';
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk;
+      });
+      child.on('close', (code) => resolve({ status: code ?? -1, stderr }));
+    });
+
+  const missing = await run(['serve', 'tests/fixtures/vulnerable-app', '--port']);
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /--port needs a value/);
+
+  const notANumber = await run(['serve', 'tests/fixtures/vulnerable-app', '--port=abc']);
+  assert.equal(notANumber.status, 2);
+  assert.match(notANumber.stderr, /--port must be an integer/);
 });
 
 test('a baseline lets an existing repo adopt the policy without blocking on day one', async () => {
@@ -710,7 +754,7 @@ test('the committed report check ignores run metadata and catches real drift', a
   const current = securityReportDrift(committed, result);
   assert.equal(current.differences, 0, `a fresh scan should match its own report: ${current.details.join('; ')}`);
 
-  const later = { ...result, id: '20990101000000-ffffffff', finishedAt: '2099-01-01T00:00:00.000Z' };
+  const later = { ...result, id: asScanId('20990101000000-ffffffff'), finishedAt: '2099-01-01T00:00:00.000Z' };
   assert.equal(
     securityReportDrift(committed, later).differences,
     0,

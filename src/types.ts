@@ -9,6 +9,23 @@
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'] as const;
 export type Severity = (typeof SEVERITIES)[number];
 
+/**
+ * Branded identifiers. They are plain strings at runtime and on the wire; the
+ * brand exists so a scan id cannot be passed where a finding id is expected,
+ * which positional routing makes easy to do by accident.
+ */
+declare const brand: unique symbol;
+type Branded<B extends string> = string & { readonly [brand]: B };
+
+export type ProjectId = Branded<'ProjectId'>;
+export type ScanId = Branded<'ScanId'>;
+export type FindingId = Branded<'FindingId'>;
+
+/** Boundary constructors: the only place a plain string becomes an id. */
+export const asProjectId = (value: string): ProjectId => value as ProjectId;
+export const asScanId = (value: string): ScanId => value as ScanId;
+export const asFindingId = (value: string): FindingId => value as FindingId;
+
 /** How much evidence backs a finding. `proven` means we executed something. */
 export type FindingStatus = 'proven' | 'confirmed' | 'suspected' | 'refuted';
 
@@ -22,7 +39,7 @@ export type ProofKind = 'sql' | 'command' | 'html' | 'path' | 'redirect' | 'ssrf
  * each identifier should be materialised ('payload' string or a taint proxy).
  */
 export interface ProofCandidate {
-  findingId: string;
+  findingId: FindingId;
   kind: ProofKind;
   expression: string;
   sink: string;
@@ -80,7 +97,7 @@ export interface DependencyRef {
 }
 
 export interface Finding {
-  id: string;
+  id: FindingId;
   ruleId: string;
   title: string;
   severity: Severity;
@@ -116,7 +133,7 @@ export interface VerdictReason {
   status: FindingStatus;
   why: string;
   fix: string;
-  findingIds: string[];
+  findingIds: FindingId[];
   locations: string[];
 }
 
@@ -166,7 +183,7 @@ export interface ScanStats {
 
 export interface ScanResult {
   schemaVersion: 1;
-  id: string;
+  id: ScanId;
   startedAt: string;
   finishedAt: string;
   durationMs: number;

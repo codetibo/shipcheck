@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fingerprint, pathExists, readJson, sortBySeverity, truncate, } from '../util.js';
+import { findingId, pathExists, isJsonObject, readJsonFile, sortBySeverity, truncate, } from '../util.js';
 const OSV_CHUNK = 500;
 const MAX_PACKAGES = 3000;
 /* ------------------------------------------------------------ manifests */
@@ -335,11 +335,19 @@ async function parseManifest(root, manifest) {
             return parseGemfileLock(text, manifest, await gemfileDirectNames(root));
     }
 }
+/* ----------------------------------------------------------- project meta */
 async function npmDirectDependencies(root) {
-    const pkg = await readJson(path.join(root, 'package.json'));
+    // Third-party metadata: an unreadable package.json must not fail the
+    // dependency audit, it only means direct/indirect cannot be told apart.
+    const pkg = await readJsonFile(path.join(root, 'package.json')).catch(() => null);
     const direct = new Set();
-    for (const bucket of [pkg?.dependencies, pkg?.devDependencies, pkg?.optionalDependencies]) {
-        for (const name of Object.keys(bucket ?? {}))
+    if (!isJsonObject(pkg))
+        return direct;
+    for (const bucket of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+        const value = pkg[bucket];
+        if (!isJsonObject(value))
+            continue;
+        for (const name of Object.keys(value))
             direct.add(name);
     }
     return direct;
@@ -629,7 +637,7 @@ export async function scanSca(ctx) {
             };
             const versionLabel = `${pkg.name}${pkg.ecosystem === 'PyPI' ? '==' : '@'}${pkg.version}`;
             findings.push({
-                id: fingerprint(['sca', pkg.ecosystem, pkg.name, vuln.id]),
+                id: findingId(['sca', pkg.ecosystem, pkg.name, vuln.id]),
                 ruleId: `sca/${vuln.id}`,
                 title: `${versionLabel} is affected by ${vuln.id}`,
                 severity,

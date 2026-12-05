@@ -11,7 +11,7 @@ TypeScript discipline in the *application* code is genuinely good — `strict` i
 
 Separately, the verdict logic has holes that produce exactly the failure this product exists to prevent: `minSeverity` removes findings from the blocking calculation, scan truncation and file-skip counts never reach the verdict, and a malformed config file silently reverts to default policy. A repository can therefore be reported SHIP while configured, or while large parts of it were never read.
 
-The published package metadata is also wrong: `main` and `types` point at files that do not exist and `declaration` is off, so the npm artifact is a working CLI but not an importable library. Calibrated verdict: **not mergeable as a security product at v0.1.x without items 1–4 of the priority list below**; the scanning engine itself is better than the average heuristic scanner and is worth keeping.
+The published package metadata also claimed entry points that did not exist: `main` and `types` pointed at files no build produces, so the npm artifact was a working CLI but not an importable library. Those fields are gone after this review and the package is documented as CLI-only (P1-3). Calibrated verdict: **not mergeable as a security product at v0.1.x without items 1–4 of the priority list below**; the scanning engine itself is better than the average heuristic scanner and is worth keeping.
 
 ---
 
@@ -65,23 +65,29 @@ The published package metadata is also wrong: `main` and `types` point at files 
 
 ## 3. Findings by Phase
 
+Line numbers cite the tree as reviewed (commit `0b42c34`), before any remediation. Where a fix later moved the code, the finding records the new location or the function name alongside the original one.
+
 ### Phase 1 — Type System Integrity
 
 ```
-[Medium] Every database read is an unchecked double assertion
-File: src/store/db.ts:105, 111, 114, 150, 170, 186, 200
+[Medium] Every database read was an unchecked double assertion (fixed after this review)
+File: src/store/db.ts — as reviewed: 105, 111, 114, 150, 170, 186, 200; after the fix: the `readText`/`readInteger`/`readVerdictStatus` readers and the `toProject`/`toScanSummary`/`toScanRow` mappers in the same file
 Category: Type Safety / Boundary
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   const projects = store.db.prepare('SELECT * FROM projects ORDER BY updated_at DESC').all() as unknown as ProjectRow[];
   .get(project.id) as unknown as Omit<ScanRow, 'report'> | undefined;
 Why it matters: `as unknown as X` tells the compiler "I have verified this shape" when nothing has. The failure mode is not hypothetical: `listProjects` reads `project.name`, `project.path`, `latest.blocking`, `latest.score` and feeds them into JSON responses and the UI. A schema migration that renames `blocking` (or a hand-edited DB) yields `undefined` counts that render as `0 blocking` in the dashboard — a security dashboard silently reporting zero.
 Suggested fix: define one row mapper per table (`function toProjectSummary(row: unknown): ProjectSummary`) that reads through `Record<string, unknown>` with explicit `typeof` checks and throws on mismatch, then cast once at that single point. `node:sqlite` returns objects, so this is ~30 lines and removes all 7 double casts.
+
+Fix applied: every read goes through `asRow` plus `readText`/`readInteger`/`readVerdictStatus`, and `toProject`/`toScanSummary`/`toScanRow` build typed rows from those. All seven `as unknown as` assertions are gone; a column that is missing, retyped or holds an unexpected verdict status throws `database schema mismatch: <table>.<column> is …, expected …` instead of arriving as `undefined`. Verified by tampering with a stored row: after `UPDATE scans SET status = 'MAYBE'`, `listProjects` throws `database schema mismatch: scans.status is "MAYBE", expected SHIP or NOT YET`, while the clean read is byte-identical to before. `ProjectSummary.id` is now `ProjectId` (P1-5).
 ```
 
 ```
-[Medium] `readJson<T>` is a cast, not a parser, and it swallows parse failures
-File: src/util.ts:423-429 (used at src/config.ts:92, src/cli.ts:229, src/cli.ts:278, src/scan/index.ts:34)
+[Medium] `readJson<T>` is a cast, not a parser, and it swallows parse failures (fixed after this review)
+File: src/util.ts — as reviewed: 423-429 (used at src/config.ts:92, src/cli.ts:229, src/cli.ts:278, src/scan/index.ts:34); after the fix: `JsonFileError`, `readJsonFile` and `jsonObject` in the same file, plus the per-artifact parsers in `src/config.ts` and `src/scan/index.ts`
 Category: Type Safety / Boundary Validation
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   export async function readJson<T>(file: string): Promise<T | null> {
     try { return JSON.parse(await fs.readFile(file, 'utf8')) as T; }
@@ -89,41 +95,52 @@ Evidence:
   }
 Why it matters: one helper is the sole validation layer for the config file, the baseline, and the scan artifacts. It cannot distinguish "file absent" from "file corrupt" from "file has the wrong shape", and returns `null` for all three. Concretely: a trailing comma in `shipcheck.config.json` deletes every `policy.ignore` rule and resets `blockOn` to `['critical','high']` with no warning, and `shipcheck prove` will `TypeError` on a scan file written by an older schema (`c.findingId.startsWith` at `src/cli.ts:241` on `undefined`).
 Suggested fix: split into `readJsonFile` (throws on syntax error with path + position) and per-artifact parsers that validate required keys and `schemaVersion`. Treat "config unparseable" as a scanner-level `error` so the verdict cannot be SHIP (the machinery for that already exists — see `src/verdict.ts:118-135`).
+
+Fix applied: `readJson<T>` is gone. `readJsonFile` (`src/util.ts:462`) returns `null` only for a missing file and otherwise throws `JsonFileError` naming the path and the parser position; `jsonObject` narrows to an object or throws with the file name. Each consumer got the artifact parser the finding asked for: `loadConfig` validates the version and the top-level shape and applies each `scan` setting through a typed `readScanSetting`; `loadBaseline` and the new `readScanArtifact`/`parseScanResult` (`src/scan/index.ts:292`) validate the baseline and scan artifacts, including `schemaVersion`, verdict, scanners and the finding fields the renderer dereferences. Config and artifact errors abort the command with exit 2, which is stronger than a scanner-level `error`: no verdict is emitted at all. Third-party metadata stays lenient by design — a corrupt `package.json` only costs the project name or the direct-dependency flags.
 ```
 
 ```
-[Medium] The published package's entry points do not exist
+[Medium] The published package's entry points do not exist (fixed after this review)
 File: package.json:10-11, tsconfig.json:16
 Category: Packaging / API surface
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
   "declaration": false,
 Why it matters: there is no `src/index.ts` (verified) and `dist/src/index.js` / `dist/src/index.d.ts` are not produced (verified). `import shipcheck from 'shipcheck'` fails at resolution; TypeScript consumers get "could not find a declaration file". Since `bin` works, the breakage is invisible to the CLI path that CI exercises — this is a shipped defect in the npm artifact only. `"types"` also advertises a `.d.ts` that `declaration: false` guarantees will never be emitted.
 Suggested fix: either add `src/index.ts` exporting the intended public API and a `tsconfig.build.json` with `"declaration": true, "declarationMap": true`, or delete `main`/`types` and document the package as CLI-only (`"packageManager"`-style intent is fine in `README`).
+
+Fix applied: took the second option. `main` and `types` are deleted, so `package.json:7-9` declares only `bin`; `declaration` stays `false` because nothing promises types any more, and `README.md` now says the package is a CLI whose machine-readable surface is `--json`. `npm pack --dry-run` succeeds (21 files), and both `action.yml` and CI already invoke `dist/src/cli.js` directly, so no consumer depended on the removed fields.
 ```
 
 ```
-[Low] Untyped CLI flag bag is stringified blindly at every consumer
-File: src/util.ts:325-367 (`parseArgs`), consumers in src/cli.ts (serveCommand / reportCommand / scanCommand)
+[Low] Untyped CLI flag bag is stringified blindly at every consumer (fixed after this review)
+File: src/util.ts:325-367 (`parseArgs`), consumers in src/cli.ts (serveCommand / reportCommand / scanCommand); after the fix: `ParsedArgs.errors` (`src/util.ts`), the guard at `src/cli.ts:509`, the port check at `src/cli.ts:441`
 Category: Type Safety
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   flags[body] = argv[++i]!;          // non-null assertion on a possibly absent argv
   const host = String(flags.host ?? process.env.SHIPCHECK_HOST ?? '127.0.0.1');
 Why it matters: `parseArgs` returns `Record<string, string | boolean>` and every consumer re-derives types with `typeof`/`Number`/`String`. `shipcheck serve --host` with no value parses as `flags.host === true`, and `String(true)` binds the server to the hostname `"true"` (ENOTFOUND at listen time, exit 2 with a confusing message). `--port` with no value becomes `1` via `Number(true)`.
 Suggested fix: a small typed command spec (`{ host: { type: 'string', default: '127.0.0.1' }, port: { type: 'number', min: 0, max: 65535 } }`) resolved in `parseArgs` and returned as a discriminated union per command. The non-null assertion at the bottom of the parse loop is the tell that the current shape is under-specified.
+
+Fix applied: `parseArgs` records a usage error when a value flag is given nothing (`--host`, `--port`, `-C`, `-d`) instead of storing `true`, and `main` prints each error and exits 2 before any command runs (`src/cli.ts:509`). `serve` validates the port numerically (`src/cli.ts:441`): `--port=abc` and `--port=99999` now exit 2 instead of binding port 1 or `NaN`. A full per-command discriminated union was not built — the two real failure modes were a missing value and a non-numeric value, and after the parse change every remaining `String(flags.x)` reads a string or `undefined`, never `true`.
 ```
 
 ```
-[Low] No nominal typing on identifiers that are routinely passed adjacently
-File: src/server/server.ts:183-281, src/store/db.ts:143-205, src/types.ts:82-140
+[Low] No nominal typing on identifiers that are routinely passed adjacently (fixed after this review)
+File: src/server/server.ts:183-281, src/store/db.ts:143-205, src/types.ts:82-140; after the fix: the brand declarations at `src/types.ts:12-27`
 Category: Type Safety / Structural typing
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   const ignoreMatch = /^\/api\/scans\/([^/]+)\/findings\/([^/]+)\/ignore$/.exec(pathname);
   const scan = getScan(options.store, ignoreMatch[1]!);
   const finding = findingFrom(scan, ignoreMatch[2]!);
 Why it matters: `projectId`, `scanId` and `findingId` are all bare `string`, so `getScan(store, findingId)` compiles. The ignore/unignore routes take two adjacent positional ids; a swap is a silent 404 today, but the same pattern at `saveConfig(scan.project.path, …)` (`:235`, `:276`) is a write against a path derived from a client-supplied project. Branded types (`type ScanId = string & { readonly __brand: 'ScanId' }`) would have caught the class of mistake at compile time and cost nothing at runtime.
 Suggested fix: brand the three id types at their construction sites (`projectId()`, `recordScan()`, `fingerprint()`), keep them as `string` on the wire.
+
+Fix applied: `ProjectId`, `ScanId` and `FindingId` are branded string types minted only by `projectId()` (`src/store/db.ts`), `asScanId(...)` in `runScan` and `findingId()` (`src/util.ts:227`), which replaces `fingerprint()` at the six scanner call sites. HTTP route parameters cross the boundary through `asProjectId`/`asScanId`/`asFindingId` in `src/server/server.ts`, which is where an unvalidated string legitimately becomes an id. `getScan(store, findingId)` — the swap that used to compile — no longer does, and `getProject(options.store, …?.id ?? '')` became an explicit null check. Ids, and therefore reports and stored rows, are unchanged: the inputs to `fingerprint()` are identical.
 ```
 
 ### Phase 2 — Async, Concurrency & Control Flow
@@ -542,7 +559,7 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P2-1 (High, the request-triggered process crash) is fixed in the same commit that adds this note, so the current open posture is **1 Critical, 2 High, 16 Medium, 14 Low — 33 of 34 open**.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low) and P2-1 (High, the request-triggered process crash) are fixed in the commits that add this note, so the current open posture is **1 Critical, 2 High, 13 Medium, 12 Low — 28 of 34 open**.
 
 Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). One of those three — availability — is now closed.
 
@@ -554,7 +571,7 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | 2 | **Make the server crash-proof and the verdict fail-closed** — P2-1 **done**: URL parsing moved inside the `try`, `clientError` handler added, handler promise caught. Remaining: compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P2-2/P3) | **S** | Both are small diffs with enormous downside. The one-request DoS was trivially reproducible and is now closed; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
 | 3 | **Stop executing repo-derived code with the CI environment** — scrub `env` for the proof child, run proofs in a child with a bounded env, or gate proofs off by default for untrusted sources; remove the “safe to run, imports nothing” claim in `src/prove.ts:13` (P6-3) | **M** | Requires a malicious repository, which is precisely the input a PR security gate accepts. `vm` is documented as not a security boundary and `env: {...process.env}` hands the child every secret the runner holds. Blast radius is CI credentials; likelihood is low but the class of attacker is exactly the one being scanned for. |
 | 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** (P6-4, P3-2, P3-3) | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
-| 5 | **Fix the publishable surface and the parsers with zero coverage** — `main`/`types`/`declaration`, `VERSION`, lockfile metadata (P1-3, P8-2, P8-1); add pnpm/yarn/`globToRegExp`/`ignoreExpired` tests (P7-1) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
+| 5 | **Fix the publishable surface and the parsers with zero coverage** — P1-3 **done**: the phantom `main`/`types` are gone and the package is documented CLI-only. Remaining: `VERSION`, lockfile metadata (P8-2, P8-1); add pnpm/yarn/`globToRegExp`/`ignoreExpired` tests (P7-1) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
 
 ## 7. What's Done Well
 
@@ -577,9 +594,18 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Check | Command | Result |
 |---|---|---|
 | Typecheck | `npx tsc -p tsconfig.json --noEmit` | exit 0 |
-| Test suite | `npm test` | 13 tests, 13 pass, 0 fail (~3.3 s) |
+| Test suite | `npm test` | 13 tests, 13 pass, 0 fail (~3.3 s) as reviewed |
+| Test suite (after Phase 1) | `npm test` | 15 tests, 15 pass, 0 fail (~4.3 s) — two regression tests added |
+| Phase 1 typecheck | `tsc -p tsconfig.json --noEmit` with the brands and parsers | exit 0 |
+| Corrupt config (after fix) | `scan` with a trailing comma in `shipcheck.config.json` | exit 2, names the file and position — previously fell back to defaults |
+| Missing flag value (after fix) | `serve --host`, `serve --port`, `scan -C` | exit 2, `--host needs a value` / `-C needs a value` |
+| Bad port (after fix) | `serve --port=abc`, `serve --port=99999` | exit 2, `--port must be an integer between 0 and 65535` |
+| Corrupt scan artifact (after fix) | `prove` / `report` on truncated JSON, `schemaVersion: 2`, and a finding with no `id` | exit 2 with the file named — no `TypeError` |
+| Corrupt baseline (after fix) | baseline `{"fingerprints":"not-an-array"}` | exit 2, names `.shipcheck/baseline.json` |
+| DB schema mismatch | `Update scans SET status='MAYBE'` via `node:sqlite`, then `listProjects` | throws `database schema mismatch: scans.status is "MAYBE" …` |
+| Packaging after fix | `npm pack --dry-run` | 21 files, no missing entry point to resolve |
 | Build reproducibility | `git status --porcelain` after `npm test` | clean — committed `dist/` matches source |
-| Missing entry points | `ls src/index.ts dist/src/index.js dist/src/index.d.ts` | all three absent |
+| Missing entry points | `ls src/index.ts dist/src/index.js dist/src/index.d.ts` | all three absent — `package.json` no longer claims them |
 | Lint config | `ls .eslintrc* eslint.config.* .prettierrc*` | none |
 | Fixture `.env` tracking | `git ls-files`, `git check-ignore -v` | untracked, matched by `.gitignore:8` |
 | Malformed `Host` crash (as found) | raw socket `GET / HTTP/1.1` + `Host: a b` | no response; process exit 1, `TypeError: Invalid URL` |

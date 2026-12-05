@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig } from '../config.js';
 import { runScan } from '../scan/index.js';
 import { getProject, getScan, listProjects, recordScan, dashboardSummary, } from '../store/db.js';
+import { asFindingId, asProjectId, asScanId } from '../types.js';
 import { pathExists } from '../util.js';
 const CONTENT_TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -161,7 +162,7 @@ export async function startServer(options) {
             }
             const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(pathname);
             if (projectMatch && method === 'GET') {
-                const detail = getProject(options.store, projectMatch[1]);
+                const detail = getProject(options.store, asProjectId(projectMatch[1]));
                 if (!detail) {
                     sendError(res, 404, 'project not found');
                     return;
@@ -171,7 +172,7 @@ export async function startServer(options) {
             }
             const rescanMatch = /^\/api\/projects\/([^/]+)\/scan$/.exec(pathname);
             if (rescanMatch && method === 'POST') {
-                const project = listProjects(options.store).find((p) => p.id === rescanMatch[1]);
+                const project = listProjects(options.store).find((p) => p.id === asProjectId(rescanMatch[1]));
                 if (!project) {
                     sendError(res, 404, 'project not found');
                     return;
@@ -183,7 +184,7 @@ export async function startServer(options) {
             }
             const scanMatch = /^\/api\/scans\/([^/]+)$/.exec(pathname);
             if (scanMatch && method === 'GET') {
-                const scan = getScan(options.store, scanMatch[1]);
+                const scan = getScan(options.store, asScanId(scanMatch[1]));
                 if (!scan) {
                     sendError(res, 404, 'scan not found');
                     return;
@@ -193,12 +194,12 @@ export async function startServer(options) {
             }
             const ignoreMatch = /^\/api\/scans\/([^/]+)\/findings\/([^/]+)\/ignore$/.exec(pathname);
             if (ignoreMatch && method === 'POST') {
-                const scan = getScan(options.store, ignoreMatch[1]);
+                const scan = getScan(options.store, asScanId(ignoreMatch[1]));
                 if (!scan) {
                     sendError(res, 404, 'scan not found');
                     return;
                 }
-                const finding = findingFrom(scan, ignoreMatch[2]);
+                const finding = findingFrom(scan, asFindingId(ignoreMatch[2]));
                 if (!finding) {
                     sendError(res, 404, 'finding not found');
                     return;
@@ -222,17 +223,18 @@ export async function startServer(options) {
                 await saveConfig(scan.project.path, config);
                 const rescan = await scanProject(scan.project.path);
                 recordScan(options.store, rescan);
-                sendJson(res, 200, { ok: true, project: getProject(options.store, listProjects(options.store).find((p) => p.path === scan.project.path)?.id ?? '') });
+                const registered = listProjects(options.store).find((p) => p.path === scan.project.path);
+                sendJson(res, 200, { ok: true, project: registered ? getProject(options.store, registered.id) : null });
                 return;
             }
             const unignoreMatch = /^\/api\/scans\/([^/]+)\/findings\/([^/]+)\/ignore$/.exec(pathname);
             if (unignoreMatch && method === 'DELETE') {
-                const scan = getScan(options.store, unignoreMatch[1]);
+                const scan = getScan(options.store, asScanId(unignoreMatch[1]));
                 if (!scan) {
                     sendError(res, 404, 'scan not found');
                     return;
                 }
-                const finding = findingFrom(scan, unignoreMatch[2]);
+                const finding = findingFrom(scan, asFindingId(unignoreMatch[2]));
                 if (!finding) {
                     sendError(res, 404, 'finding not found');
                     return;
@@ -265,7 +267,8 @@ export async function startServer(options) {
                 }
                 const rescan = await scanProject(scan.project.path);
                 recordScan(options.store, rescan);
-                sendJson(res, 200, { ok: true, project: getProject(options.store, listProjects(options.store).find((p) => p.path === scan.project.path)?.id ?? '') });
+                const registered = listProjects(options.store).find((p) => p.path === scan.project.path);
+                sendJson(res, 200, { ok: true, project: registered ? getProject(options.store, registered.id) : null });
                 return;
             }
             sendError(res, 404, 'unknown endpoint');

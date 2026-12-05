@@ -1,5 +1,5 @@
 import ts from 'typescript';
-import { fingerprint, readTextFile, truncate } from '../util.js';
+import { findingId, readTextFile, truncate } from '../util.js';
 /**
  * AST-based SAST with intra-file taint tracking.
  *
@@ -801,7 +801,7 @@ export async function scanSast(ctx) {
             const meta = RULES[hit.ruleId];
             const { line, column } = lineOf(sourceFile, hit.node);
             const snippet = truncate(hit.node.getText(sourceFile).split('\n')[0]?.trim() ?? '', 200);
-            const id = fingerprint([hit.ruleId, file.path, String(line), snippet]);
+            const id = findingId([hit.ruleId, file.path, String(line), snippet]);
             const staticFlow = hit.expression
                 ? truncate(hit.expression.getText(sourceFile).replace(/\s+/g, ' '), 220)
                 : hit.sink;

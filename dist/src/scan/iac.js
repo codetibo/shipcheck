@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { fingerprint, pathExists, readTextFile, redactSecret, trackedFiles, truncate, } from '../util.js';
+import { findingId, pathExists, readTextFile, redactSecret, trackedFiles, truncate, } from '../util.js';
 function lastUser(lines) {
     for (let i = lines.length - 1; i >= 0; i--) {
         const match = /^\s*USER\s+(\S+)/i.exec(lines[i]);
@@ -216,7 +216,7 @@ export async function scanIac(ctx) {
                 evidence.push({ kind: 'git', summary: 'File is tracked by git — its contents are in repository history.' });
             }
             findings.push({
-                id: fingerprint([rule.id, file.path, String(hitLine)]),
+                id: findingId([rule.id, file.path, String(hitLine)]),
                 ruleId: rule.id,
                 title: rule.title,
                 severity: rule.severity,
@@ -243,7 +243,7 @@ export async function scanIac(ctx) {
             const envTracked = tracked ? tracked.has('.env') : false;
             if (!envTracked) {
                 findings.push({
-                    id: fingerprint(['iac/gitignore-missing-env', '.env']),
+                    id: findingId(['iac/gitignore-missing-env', '.env']),
                     ruleId: 'iac/gitignore-missing-env',
                     title: '.env is not covered by .gitignore',
                     severity: 'low',

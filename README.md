@@ -40,7 +40,9 @@ shipcheck serve           # dashboard on http://127.0.0.1:4173
 ```
 
 Published builds also run as `npx shipcheck`. Scan another path with
-`shipcheck scan ../another-repo`.
+`shipcheck scan ../another-repo`. The package is a CLI only: it declares no
+`main`/`types` entry point, so `import ... from 'shipcheck'` is not a supported
+API — the machine-readable surface is the `--json` scan report.
 
 Exit code is `0` for **SHIP** and `1` for **NOT YET**, so it drops straight into
 CI, pre-commit hooks and coding agents.

@@ -9,9 +9,10 @@ import type {
   Severity,
 } from '../types.js';
 import {
-  fingerprint,
+  findingId,
   pathExists,
-  readJson,
+  isJsonObject,
+  readJsonFile,
   sortBySeverity,
   truncate,
 } from '../util.js';
@@ -399,17 +400,16 @@ async function parseManifest(root: string, manifest: Manifest): Promise<Map<stri
 
 /* ----------------------------------------------------------- project meta */
 
-interface PackageJson {
-  dependencies?: Record<string, string>;
-  devDependencies?: Record<string, string>;
-  optionalDependencies?: Record<string, string>;
-}
-
 async function npmDirectDependencies(root: string): Promise<Set<string>> {
-  const pkg = await readJson<PackageJson>(path.join(root, 'package.json'));
+  // Third-party metadata: an unreadable package.json must not fail the
+  // dependency audit, it only means direct/indirect cannot be told apart.
+  const pkg = await readJsonFile(path.join(root, 'package.json')).catch(() => null);
   const direct = new Set<string>();
-  for (const bucket of [pkg?.dependencies, pkg?.devDependencies, pkg?.optionalDependencies]) {
-    for (const name of Object.keys(bucket ?? {})) direct.add(name);
+  if (!isJsonObject(pkg)) return direct;
+  for (const bucket of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    const value = pkg[bucket];
+    if (!isJsonObject(value)) continue;
+    for (const name of Object.keys(value)) direct.add(name);
   }
   return direct;
 }
@@ -721,7 +721,7 @@ export async function scanSca(ctx: ScanContext): Promise<ScannerResult> {
       const versionLabel = `${pkg.name}${pkg.ecosystem === 'PyPI' ? '==' : '@'}${pkg.version}`;
 
       findings.push({
-        id: fingerprint(['sca', pkg.ecosystem, pkg.name, vuln.id]),
+        id: findingId(['sca', pkg.ecosystem, pkg.name, vuln.id]),
         ruleId: `sca/${vuln.id}`,
         title: `${versionLabel} is affected by ${vuln.id}`,
         severity,

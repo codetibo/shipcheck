@@ -17,28 +17,46 @@ import type {
 import {
   ensureDir,
   fingerprint,
-  readJson,
+  isJsonObject,
+  isSeverity,
+  JsonFileError,
+  jsonObject,
+  readJsonFile,
   shortId,
   walkFiles,
   writeFile,
 } from '../util.js';
+import { asScanId } from '../types.js';
 import { scanSecrets } from './secrets.js';
 import { scanSast } from './sast.js';
 import { scanSca } from './sca.js';
 import { scanIac } from './iac.js';
 
-export interface BaselineFile {
-  createdAt?: string;
-  fingerprints?: string[];
-}
-
 export const BASELINE_FILE = '.shipcheck/baseline.json';
 
 export async function loadBaseline(root: string): Promise<{ set: Set<string>; createdAt?: string } | null> {
-  const data = await readJson<BaselineFile>(path.join(root, BASELINE_FILE));
-  if (!data) return null;
-  const list = Array.isArray(data.fingerprints) ? data.fingerprints : [];
-  return { set: new Set(list), createdAt: data.createdAt };
+  const file = path.join(root, BASELINE_FILE);
+  const data = await readJsonFile(file);
+  if (data === null) return null;
+  const record = jsonObject(data, file);
+  const list = record.fingerprints;
+  if (list !== undefined && !Array.isArray(list)) {
+    // A baseline we cannot read must not silently become "nothing baselined":
+    // that flips accepted findings back on, which is safe, but it also hides
+    // that the file is corrupt.
+    throw new JsonFileError(file, 'has a fingerprints value that is not an array');
+  }
+  const fingerprints: string[] = [];
+  if (Array.isArray(list)) {
+    for (const entry of list) {
+      if (typeof entry !== 'string') {
+        throw new JsonFileError(file, 'has a non-string entry in fingerprints');
+      }
+      fingerprints.push(entry);
+    }
+  }
+  const createdAt = typeof record.createdAt === 'string' ? record.createdAt : undefined;
+  return { set: new Set(fingerprints), createdAt };
 }
 
 export async function saveBaseline(root: string, findings: Finding[]): Promise<string> {
@@ -213,7 +231,7 @@ export async function runScan(options: ScanOptions): Promise<ScanResult> {
   const git = await import('../util.js').then(({ gitInfo }) => gitInfo(root));
   const result: ScanResult = {
     schemaVersion: 1,
-    id: `${startedAt.toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${shortId()}`,
+    id: asScanId(`${startedAt.toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${shortId()}`),
     startedAt: startedAt.toISOString(),
     finishedAt: finishedAt.toISOString(),
     durationMs: finishedAt.getTime() - startedAt.getTime(),
@@ -261,6 +279,70 @@ export async function ensureShipcheckDir(root: string): Promise<string> {
   const dir = path.join(root, '.shipcheck');
   await ensureDir(dir);
   return dir;
+}
+
+/* ------------------------------------------------ reading scan artifacts */
+
+/**
+ * Read an artifact written by `runScan` (or by an older shipcheck).
+ * `parseScanResult` checks the fields the CLI, the verdict and the report
+ * renderer dereference, so a stale schema fails with a sentence naming the
+ * file instead of a `TypeError` deep inside a renderer.
+ */
+export async function readScanArtifact(file: string): Promise<ScanResult | null> {
+  const data = await readJsonFile(file);
+  if (data === null) return null;
+  return parseScanResult(data, file);
+}
+
+export function parseScanResult(value: unknown, file: string): ScanResult {
+  const record = jsonObject(value, file);
+  if (record.schemaVersion !== 1) {
+    throw new JsonFileError(
+      file,
+      `has schemaVersion ${JSON.stringify(record.schemaVersion ?? null)}; this build reads 1`,
+    );
+  }
+  const project = record.project;
+  if (!isJsonObject(project) || typeof project.name !== 'string' || typeof project.path !== 'string') {
+    throw new JsonFileError(file, 'has no project name/path');
+  }
+  const verdict = record.verdict;
+  if (!isJsonObject(verdict) || (verdict.status !== 'SHIP' && verdict.status !== 'NOT YET')) {
+    throw new JsonFileError(file, 'has no SHIP / NOT YET verdict');
+  }
+  if (!Array.isArray(record.findings)) {
+    throw new JsonFileError(file, 'has no findings array');
+  }
+  record.findings.forEach((finding, index) => validateFinding(finding, file, index));
+  if (!Array.isArray(record.scanners)) {
+    throw new JsonFileError(file, 'has no scanners array');
+  }
+  if (record.proofCandidates !== undefined && !Array.isArray(record.proofCandidates)) {
+    throw new JsonFileError(file, 'has a proofCandidates value that is not an array');
+  }
+  // Those are the fields consumers rely on; the rest is this package's own
+  // output and is covered by the schemaVersion check above.
+  return value as ScanResult;
+}
+
+function validateFinding(value: unknown, file: string, index: number): void {
+  const where = `findings[${index}]`;
+  if (!isJsonObject(value)) throw new JsonFileError(file, `${where} is not an object`);
+  for (const key of ['id', 'ruleId', 'title', 'message', 'why', 'fix'] as const) {
+    if (typeof value[key] !== 'string') {
+      throw new JsonFileError(file, `${where}.${key} is missing or not a string`);
+    }
+  }
+  if (typeof value.severity !== 'string' || !isSeverity(value.severity)) {
+    throw new JsonFileError(file, `${where}.severity is not one of critical/high/medium/low/info`);
+  }
+  if (!Array.isArray(value.evidence)) {
+    throw new JsonFileError(file, `${where}.evidence is not an array`);
+  }
+  if (typeof value.blocking !== 'boolean') {
+    throw new JsonFileError(file, `${where}.blocking is not a boolean`);
+  }
 }
 
 export { fingerprint };

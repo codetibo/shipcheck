@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type { Evidence, Finding, ScanContext, ScannerResult, Severity } from '../types.js';
 import {
-  fingerprint,
+  findingId,
   pathExists,
   readTextFile,
   redactSecret,
@@ -240,7 +240,7 @@ export async function scanIac(ctx: ScanContext): Promise<ScannerResult> {
       }
 
       findings.push({
-        id: fingerprint([rule.id, file.path, String(hitLine)]),
+        id: findingId([rule.id, file.path, String(hitLine)]),
         ruleId: rule.id,
         title: rule.title,
         severity: rule.severity,
@@ -268,7 +268,7 @@ export async function scanIac(ctx: ScanContext): Promise<ScannerResult> {
       const envTracked = tracked ? tracked.has('.env') : false;
       if (!envTracked) {
         findings.push({
-          id: fingerprint(['iac/gitignore-missing-env', '.env']),
+          id: findingId(['iac/gitignore-missing-env', '.env']),
           ruleId: 'iac/gitignore-missing-env',
           title: '.env is not covered by .gitignore',
           severity: 'low',

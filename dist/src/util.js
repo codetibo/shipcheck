@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { asFindingId } from './types.js';
 /* ------------------------------------------------------------------ paths */
 export function toPosix(p) {
     return p.split(path.sep).join('/');
@@ -201,6 +202,10 @@ export function sha256(value) {
 export function fingerprint(parts) {
     return sha256(parts.filter((p) => p !== undefined && p !== null).join('\u0000')).slice(0, 20);
 }
+/** The one place a finding id is minted from its identifying parts. */
+export function findingId(parts) {
+    return asFindingId(fingerprint(parts));
+}
 /** Shannon entropy in bits per character (0 for a constant string). */
 export function shannonEntropy(value) {
     if (!value.length)
@@ -287,6 +292,7 @@ const BOOLEAN_FLAGS = new Set([
 export function parseArgs(argv) {
     const flags = {};
     const positionals = [];
+    const errors = [];
     let command = 'scan';
     let i = 0;
     if (argv[0] && !argv[0].startsWith('-')) {
@@ -305,20 +311,34 @@ export function parseArgs(argv) {
             if (eq !== -1) {
                 flags[body.slice(0, eq)] = body.slice(eq + 1);
             }
-            else if (BOOLEAN_FLAGS.has(body) || argv[i + 1]?.startsWith('--')) {
-                flags[body] = true;
-            }
-            else if (argv[i + 1] === undefined) {
+            else if (BOOLEAN_FLAGS.has(body)) {
                 flags[body] = true;
             }
             else {
-                flags[body] = argv[++i];
+                const value = argv[i + 1];
+                if (value === undefined || value.startsWith('--')) {
+                    // A value flag with nothing to bind is a usage error, not `true`:
+                    // `--host` used to become the hostname "true" and `--port` port 1.
+                    flags[body] = true;
+                    errors.push(`--${body} needs a value`);
+                }
+                else {
+                    flags[body] = value;
+                    i += 1;
+                }
             }
         }
         else if (arg.startsWith('-') && arg.length > 1) {
             const key = arg.slice(1);
             if (key === 'C' || key === 'd') {
-                flags[key] = argv[++i];
+                const value = argv[i + 1];
+                if (value === undefined || value.startsWith('-')) {
+                    errors.push(`-${key} needs a value`);
+                }
+                else {
+                    flags[key] = value;
+                    i += 1;
+                }
             }
             else {
                 flags[key] = true;
@@ -328,7 +348,7 @@ export function parseArgs(argv) {
             positionals.push(arg);
         }
     }
-    return { command, positionals, flags };
+    return { command, positionals, flags, errors };
 }
 /* --------------------------------------------------------------------- git */
 function git(root, args) {
@@ -383,13 +403,50 @@ export async function pathExists(p) {
         return false;
     }
 }
-export async function readJson(file) {
+/**
+ * A file that exists but cannot be understood. Carries the path so the CLI can
+ * name the file the operator has to fix instead of silently defaulting.
+ */
+export class JsonFileError extends Error {
+    constructor(file, detail) {
+        super(`${file}: ${detail}`);
+        this.name = 'JsonFileError';
+    }
+}
+/**
+ * Read and parse a JSON file. Returns `null` only when the file does not exist;
+ * an unreadable or malformed file throws with the path and the parser message.
+ * Callers narrow the result with an artifact-specific parser (see
+ * `parseConfigDocument`, `parseScanResult`).
+ */
+export async function readJsonFile(file) {
+    let text;
     try {
-        return JSON.parse(await fs.readFile(file, 'utf8'));
+        text = await fs.readFile(file, 'utf8');
     }
-    catch {
-        return null;
+    catch (error) {
+        const code = error instanceof Error && 'code' in error ? String(error.code) : '';
+        if (code === 'ENOENT')
+            return null;
+        throw new JsonFileError(file, `cannot be read${code ? ` (${code})` : ''}`);
     }
+    try {
+        return JSON.parse(text);
+    }
+    catch (error) {
+        throw new JsonFileError(file, `is not valid JSON — ${error instanceof Error ? error.message : String(error)}`);
+    }
+}
+export function isJsonObject(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+/** Narrow parsed JSON to an object, naming the file when it is not one. */
+export function jsonObject(value, file) {
+    if (!isJsonObject(value)) {
+        const found = value === null ? 'null' : Array.isArray(value) ? 'an array' : typeof value;
+        throw new JsonFileError(file, `must contain a JSON object, found ${found}`);
+    }
+    return value;
 }
 export function truncate(value, max) {
     if (value.length <= max)

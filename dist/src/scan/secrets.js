@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
 import readline from 'node:readline';
-import { fingerprint, matchesAny, pathExists, readTextFile, redactSecret, sha256, shannonEntropy, trackedFiles, truncate, } from '../util.js';
+import { findingId, matchesAny, pathExists, readTextFile, redactSecret, sha256, shannonEntropy, trackedFiles, truncate, } from '../util.js';
 const PROVIDER_FIX = (provider) => `Rotate the ${provider} credential now, purge it from git history (git filter-repo), and load it from an environment variable or secret manager instead.`;
 const AWS_KEY_SOURCE = String.raw `\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{16}\b`;
 const RULES = [
@@ -277,7 +277,7 @@ export async function scanSecrets(ctx) {
                 }
                 const snippet = truncate(line.replace(value, redactSecret(value)).trim(), 200);
                 findings.push({
-                    id: fingerprint([rule.id, file.path, snippet, String(lineNo)]),
+                    id: findingId([rule.id, file.path, snippet, String(lineNo)]),
                     ruleId: rule.id,
                     title: rule.title,
                     severity: rule.severity,
@@ -509,7 +509,7 @@ async function scanGitHistory(ctx, treeHashes) {
             },
         ];
         return {
-            id: fingerprint([record.rule.id, 'git-history', record.path, sha256(record.value).slice(0, 12)]),
+            id: findingId([record.rule.id, 'git-history', record.path, sha256(record.value).slice(0, 12)]),
             ruleId: record.rule.id,
             title: `${record.rule.title} (removed from HEAD, still in git history)`,
             severity: record.rule.severity,

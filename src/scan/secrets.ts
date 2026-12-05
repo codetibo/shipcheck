@@ -9,7 +9,7 @@ import type {
   Severity,
 } from '../types.js';
 import {
-  fingerprint,
+  findingId,
   matchesAny,
   pathExists,
   readTextFile,
@@ -332,7 +332,7 @@ export async function scanSecrets(ctx: ScanContext): Promise<ScannerResult> {
           const snippet = truncate(line.replace(value, redactSecret(value)).trim(), 200);
 
           findings.push({
-            id: fingerprint([rule.id, file.path, snippet, String(lineNo)]),
+            id: findingId([rule.id, file.path, snippet, String(lineNo)]),
             ruleId: rule.id,
             title: rule.title,
             severity: rule.severity,
@@ -589,7 +589,7 @@ async function scanGitHistory(
     ];
 
     return {
-      id: fingerprint([record.rule.id, 'git-history', record.path, sha256(record.value).slice(0, 12)]),
+      id: findingId([record.rule.id, 'git-history', record.path, sha256(record.value).slice(0, 12)]),
       ruleId: record.rule.id,
       title: `${record.rule.title} (removed from HEAD, still in git history)`,
       severity: record.rule.severity,

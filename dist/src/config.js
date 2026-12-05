@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { matchesAny, pathExists, readJson, scanConfigDefaults, severityRank, } from './util.js';
+import { isJsonObject, isSeverity, JsonFileError, jsonObject, matchesAny, pathExists, readJsonFile, scanConfigDefaults, } from './util.js';
 export const CONFIG_FILENAMES = ['shipcheck.config.json', '.shipcheck.json', '.shipcheckrc.json'];
 export const DEFAULT_POLICY = {
     blockOn: ['critical', 'high'],
@@ -27,9 +27,12 @@ export async function findConfigFile(root) {
     return null;
 }
 async function detectProjectName(root) {
-    const pkg = await readJson(path.join(root, 'package.json'));
-    if (pkg?.name)
+    // Third-party metadata: unreadable or malformed here falls back to the
+    // other markers rather than failing the scan.
+    const pkg = await readJsonFile(path.join(root, 'package.json')).catch(() => null);
+    if (isJsonObject(pkg) && typeof pkg.name === 'string' && pkg.name) {
         return pkg.name.replace(/^@[^/]+\//, '');
+    }
     const cargo = await fs
         .readFile(path.join(root, 'Cargo.toml'), 'utf8')
         .then((text) => /^\s*name\s*=\s*"([^"]+)"/m.exec(text)?.[1])
@@ -37,6 +40,46 @@ async function detectProjectName(root) {
     if (cargo)
         return cargo;
     return path.basename(root);
+}
+/**
+ * Apply one `scan` setting, narrowed to the type its default declares. A value
+ * of the wrong type keeps its default — the same leniency as before — but it
+ * can no longer land in the resolved config as the wrong type.
+ */
+function readScanSetting(scan, key, value) {
+    switch (key) {
+        case 'ignore':
+        case 'secretFiles':
+            if (Array.isArray(value)) {
+                scan[key] = value.filter((entry) => typeof entry === 'string');
+            }
+            return;
+        case 'maxFileSizeKb':
+        case 'maxFiles':
+            if (typeof value === 'number')
+                scan[key] = value;
+            return;
+        case 'osvApiUrl':
+            if (typeof value === 'string')
+                scan.osvApiUrl = value;
+            return;
+        case 'secrets':
+        case 'sast':
+        case 'sca':
+        case 'iac':
+        case 'gitHistory':
+            if (typeof value === 'boolean')
+                scan[key] = value;
+            return;
+        default:
+            return;
+    }
+}
+function stringList(value) {
+    if (!Array.isArray(value))
+        return undefined;
+    const list = value.filter((entry) => typeof entry === 'string');
+    return list.length > 0 ? list : undefined;
 }
 function coercePolicy(input) {
     const policy = {
@@ -46,25 +89,40 @@ function coercePolicy(input) {
     };
     if (!input)
         return policy;
-    if (Array.isArray(input.blockOn)) {
-        const valid = input.blockOn.filter((s) => ['critical', 'high', 'medium', 'low', 'info'].includes(s));
+    const blockOn = input.blockOn;
+    if (Array.isArray(blockOn)) {
+        const valid = blockOn.filter((s) => typeof s === 'string' && isSeverity(s));
         if (valid.length)
             policy.blockOn = valid;
     }
     if (typeof input.suspectedBlocks === 'boolean')
         policy.suspectedBlocks = input.suspectedBlocks;
-    if (input.minSeverity && input.minSeverity in severityRank)
+    if (typeof input.minSeverity === 'string' && isSeverity(input.minSeverity)) {
         policy.minSeverity = input.minSeverity;
-    if (Array.isArray(input.ignore)) {
-        policy.ignore = input.ignore
-            .filter((rule) => Boolean(rule) && typeof rule === 'object' && typeof rule.reason === 'string')
-            .map((rule) => ({
-            rules: Array.isArray(rule.rules) ? rule.rules.filter((r) => typeof r === 'string') : undefined,
-            paths: Array.isArray(rule.paths) ? rule.paths.filter((p) => typeof p === 'string') : undefined,
-            reason: rule.reason,
-            author: typeof rule.author === 'string' ? rule.author : undefined,
-            expires: typeof rule.expires === 'string' ? rule.expires : undefined,
-        }));
+    }
+    const ignore = input.ignore;
+    if (Array.isArray(ignore)) {
+        const rules = [];
+        for (const entry of ignore) {
+            if (!isJsonObject(entry))
+                continue;
+            // An ignore without a written reason is not a policy, it is a mute button.
+            if (typeof entry.reason !== 'string')
+                continue;
+            const rule = { reason: entry.reason };
+            const paths = stringList(entry.paths);
+            const patterns = stringList(entry.rules);
+            if (patterns)
+                rule.rules = patterns;
+            if (paths)
+                rule.paths = paths;
+            if (typeof entry.author === 'string')
+                rule.author = entry.author;
+            if (typeof entry.expires === 'string')
+                rule.expires = entry.expires;
+            rules.push(rule);
+        }
+        policy.ignore = rules;
     }
     return policy;
 }
@@ -73,28 +131,36 @@ export async function loadConfig(root) {
     const project = await detectProjectName(root);
     if (!configPath)
         return emptyConfig(project);
-    const raw = (await readJson(configPath)) ?? { version: 1 };
+    // The file existed a moment ago, so a null here means it vanished; either
+    // way there is no config to apply. A malformed file is different: it throws,
+    // because silently reverting to defaults used to drop every ignore rule.
+    const document = await readJsonFile(configPath);
+    if (document === null)
+        return emptyConfig(project);
+    const parsed = jsonObject(document, configPath);
+    if (parsed.version !== undefined && parsed.version !== 1) {
+        throw new JsonFileError(configPath, `declares version ${JSON.stringify(parsed.version)}; this build understands version 1`);
+    }
     const defaults = scanConfigDefaults();
     const scan = { ...defaults };
-    for (const key of Object.keys(defaults)) {
-        const value = raw.scan?.[key];
-        if (value !== undefined && typeof value === typeof defaults[key]) {
-            scan[key] = value;
+    if (parsed.scan !== undefined) {
+        const scanRaw = jsonObject(parsed.scan, configPath);
+        for (const key of Object.keys(defaults)) {
+            const value = scanRaw[key];
+            if (value !== undefined && typeof value === typeof defaults[key]) {
+                readScanSetting(scan, key, value);
+            }
         }
     }
-    if (Array.isArray(raw.scan?.ignore)) {
-        scan.ignore = raw.scan.ignore.filter((v) => typeof v === 'string');
-    }
-    if (Array.isArray(raw.scan?.secretFiles)) {
-        scan.secretFiles = raw.scan.secretFiles.filter((v) => typeof v === 'string');
-    }
+    const policy = coercePolicy(parsed.policy === undefined ? undefined : jsonObject(parsed.policy, configPath));
+    const resolvedProject = typeof parsed.project === 'string' && parsed.project.trim() ? parsed.project.trim() : project;
     return {
         version: 1,
-        project: typeof raw.project === 'string' && raw.project.trim() ? raw.project.trim() : project,
+        project: resolvedProject,
         scan,
-        policy: coercePolicy(raw.policy),
+        policy,
         configPath,
-        raw,
+        raw: { version: 1, project: resolvedProject, scan, policy },
     };
 }
 export function serializeConfig(config) {
