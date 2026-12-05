@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import ts from 'typescript';
 import type { Finding, ProofCandidate, ProofKind } from './types.js';
@@ -196,6 +196,46 @@ test(${JSON.stringify(`${title} — ${summary}`)}, () => {
 `;
 }
 
+const PROOF_TIMEOUT_MS = 20_000;
+
+interface ProofRun {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Run one harness without blocking the event loop. The previous `spawnSync`
+ * stopped the process — and with it the dashboard, its health check and any
+ * other request — for up to 20 s per proof, up to `MAX_PROOFS` times.
+ */
+function runNodeTest(proofPath: string, cwd: string, env: NodeJS.ProcessEnv): Promise<ProofRun> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ['--test', proofPath], {
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), PROOF_TIMEOUT_MS);
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ status: null, stdout, stderr: `${stderr}${error.message}` });
+    });
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
+
 export interface ProofRunSummary {
   attempted: number;
   proven: number;
@@ -249,14 +289,9 @@ export async function runProofs(
     const env: NodeJS.ProcessEnv = { ...process.env };
     delete env.NODE_TEST_CONTEXT;
     delete env.NODE_OPTIONS;
-    const run = spawnSync(process.execPath, ['--test', proofPath], {
-      cwd: root,
-      encoding: 'utf8',
-      timeout: 20000,
-      env,
-    });
+    const run = await runNodeTest(proofPath, root, env);
     summary.attempted++;
-    const output = `${run.stdout ?? ''}\n${run.stderr ?? ''}`.trim();
+    const output = `${run.stdout}\n${run.stderr}`.trim();
     const ok = run.status === 0 && !/not ok|AssertionError/.test(output);
     const relative = path.relative(root, proofPath).split(path.sep).join('/');
 

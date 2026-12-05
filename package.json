@@ -16,6 +16,7 @@
     "build": "npm run clean && tsc -p tsconfig.build.json && node scripts/copy-web.mjs",
     "dev": "node --experimental-strip-types src/cli.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src tests",
     "test": "npm run build && npm run build:tests && node --test dist/tests/*.test.js",
     "build:tests": "tsc -p tsconfig.json",
     "start": "node dist/src/cli.js",
@@ -28,7 +29,9 @@
     "typescript": "^5.7.2"
   },
   "devDependencies": {
-    "@types/node": "^22.10.2"
+    "@types/node": "^22.10.2",
+    "eslint": "^9.39.5",
+    "typescript-eslint": "^8.74.0"
   },
   "keywords": [
     "security",

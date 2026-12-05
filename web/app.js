@@ -431,12 +431,17 @@ async function loadProjects() {
 
 async function loadProject(id) {
   state.loading = true;
-  const detail = await api(`/api/projects/${encodeURIComponent(id)}`);
-  state.projectId = id;
-  state.detail = detail;
-  state.loading = false;
-  renderSidebar();
-  renderView();
+  try {
+    const detail = await api(`/api/projects/${encodeURIComponent(id)}`);
+    state.projectId = id;
+    state.detail = detail;
+    renderSidebar();
+    renderView();
+  } finally {
+    // A failed fetch used to leave loading true forever, which turned the
+    // 30 s refresh into a permanent no-op on a stale dashboard.
+    state.loading = false;
+  }
 }
 
 async function refresh() {
@@ -587,5 +592,6 @@ document.addEventListener('keydown', (event) => {
 
 refresh();
 setInterval(() => {
-  if (!state.loading) refresh().catch(() => {});
+  if (state.loading) return;
+  refresh().catch((error) => toast(error.message, true));
 }, 30000);

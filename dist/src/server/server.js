@@ -110,6 +110,16 @@ export async function startServer(options) {
     if (!assets) {
         throw new Error(`dashboard assets missing at ${root} (run npm run build)`);
     }
+    // Scans are CPU-bound, and the dashboard polls while they run. Serialising
+    // them keeps a burst of POSTs from running several scans (and their proof
+    // children) at once; each caller still awaits its own scan and receives the
+    // same response shape as before.
+    let scanQueue = Promise.resolve();
+    const scanProjectQueued = (projectRoot) => {
+        const run = scanQueue.then(() => scanProject(projectRoot));
+        scanQueue = run.catch(() => undefined);
+        return run;
+    };
     const handler = async (req, res) => {
         try {
             const url = parseRequestUrl(req);
@@ -155,7 +165,7 @@ export async function startServer(options) {
                     sendError(res, 400, `not a directory: ${projectRoot}`);
                     return;
                 }
-                const scan = await scanProject(projectRoot);
+                const scan = await scanProjectQueued(projectRoot);
                 recordScan(options.store, scan);
                 sendJson(res, 201, { project: listProjects(options.store).find((p) => p.path === projectRoot), scan });
                 return;
@@ -177,7 +187,7 @@ export async function startServer(options) {
                     sendError(res, 404, 'project not found');
                     return;
                 }
-                const scan = await scanProject(project.path);
+                const scan = await scanProjectQueued(project.path);
                 recordScan(options.store, scan);
                 sendJson(res, 200, getProject(options.store, project.id));
                 return;
@@ -221,7 +231,7 @@ export async function startServer(options) {
                     expires,
                 });
                 await saveConfig(scan.project.path, config);
-                const rescan = await scanProject(scan.project.path);
+                const rescan = await scanProjectQueued(scan.project.path);
                 recordScan(options.store, rescan);
                 const registered = listProjects(options.store).find((p) => p.path === scan.project.path);
                 sendJson(res, 200, { ok: true, project: registered ? getProject(options.store, registered.id) : null });
@@ -265,7 +275,7 @@ export async function startServer(options) {
                 if (removed) {
                     await saveConfig(scan.project.path, config);
                 }
-                const rescan = await scanProject(scan.project.path);
+                const rescan = await scanProjectQueued(scan.project.path);
                 recordScan(options.store, rescan);
                 const registered = listProjects(options.store).find((p) => p.path === scan.project.path);
                 sendJson(res, 200, { ok: true, project: registered ? getProject(options.store, registered.id) : null });

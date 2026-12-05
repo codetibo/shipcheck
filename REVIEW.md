@@ -168,9 +168,10 @@ Fix applied: `new URL` moved into a `parseRequestUrl()` helper that returns `nul
 ```
 
 ```
-[Medium] Scans run synchronously inside request handlers; proofs spawn up to 80 blocking child processes
-File: src/server/server.ts:75-83, 166, 183-194; src/prove.ts:249-256
+[Medium] Scans run synchronously inside request handlers; proofs spawn up to 80 blocking child processes (fixed after this review)
+File: src/server/server.ts:75-83, 166, 183-194; src/prove.ts:249-256; after the fix: `runNodeTest` in `src/prove.ts` and the scan queue in `startServer`
 Category: Async / Availability
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   const run = spawnSync(process.execPath, ['--test', proofPath], { cwd: root, timeout: 20000, env });
   ...
@@ -178,12 +179,15 @@ Evidence:
   recordScan(options.store, scan);
 Why it matters: `spawnSync` blocks the event loop for up to 20 s per proof, and `MAX_PROOFS = 80` (`src/prove.ts:74`). A single `POST /api/projects` on a repo with many tainted sinks can freeze the dashboard for minutes; `/api/health` stops answering, the Docker `HEALTHCHECK` fails, and the container is restarted mid-scan by orchestration. The unauthenticated ignore/rescan endpoints (P4-1) make this a trivial remote availability attack.
 Suggested fix: `spawn` + `await` (async child) or a small worker pool; move the scan out of the request path (accept → 202 with a scan id, poll `/api/scans/:id`); add an overall per-request timeout and a bounded queue depth.
+
+Fix applied: `spawnSync` is gone. `runNodeTest()` (`src/prove.ts`) spawns `node --test` with pipes, collects stdout/stderr, and kills the child after the same 20 s, so the event loop stays free while proofs run — the scan itself was already `await`ed, and the blocking was entirely the synchronous child. In the server, scans go through a one-at-a-time queue (`scanProjectQueued` in `startServer`), so a burst of POSTs cannot start several scans and their proof children at once; the response shape is unchanged (`201`/`200` carrying the scan), so the dashboard needed no change. Verified with two concurrent `POST /api/projects` against a fixture with a proof: both returned `201` (374 ms for both) and `/api/health` answered every poll — 16 polls at 20 ms intervals, worst latency 24 ms. Moving the scan out of the request path (accept → 202 + poll) was deliberately not done: it changes the API the dashboard depends on, which is a product decision rather than a defect fix.
 ```
 
 ```
-[Medium] `state.loading` is never reset on error, so live refresh dies permanently after one failure
+[Medium] `state.loading` is never reset on error, so live refresh dies permanently after one failure (fixed after this review)
 File: web/app.js:432-439, 589-591
 Category: Async / UI state
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   async function loadProject(id) {
     state.loading = true;
@@ -194,15 +198,20 @@ Evidence:
   setInterval(() => { if (!state.loading) refresh().catch(() => {}); }, 30000);
 Why it matters: any transient 500 (which P3-3 makes reachable with a bad body) leaves `loading === true` forever and the 30 s poll becomes a no-op. The dashboard then shows stale verdicts with no indication — the operator believes they are looking at current scan results. `.catch(() => {})` on the interval guarantees the failure is never surfaced.
 Suggested fix: `try/finally` around the body of `loadProject`, and surface the failure in the existing toast instead of swallowing it.
+
+Fix applied: `loadProject` wraps its body in `try/finally`, so `state.loading` is cleared whether the fetch succeeds or throws and the 30 s poll keeps working after a transient 500; the interval's `.catch(() => {})` became a `toast`, so a failed refresh is visible rather than silent. `state.projectId` and `state.detail` are only replaced after a successful fetch, so a failure leaves the last good view on screen instead of blanking it.
 ```
 
 ```
-[Low] No lint rule for floating promises; the one `void` in the codebase is the exact anti-pattern
-File: src/server/server.ts:291 (no ESLint config exists in the repo)
+[Low] No lint rule for floating promises; the one `void` in the codebase is the exact anti-pattern (fixed after this review)
+File: src/server/server.ts:291 (no ESLint config exists in the repo); after the fix: `eslint.config.js`, `npm run lint`, and a `Lint` step in `.github/workflows/shipcheck.yml`
 Category: Async / Tooling
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `void handler(req, res);`
 Why it matters: with no ESLint at all, `@typescript-eslint/no-floating-promises` and `no-misused-promises` are unenforced, so the `void`-to-silence convention will keep reappearing. It already hid P2-1.
 Suggested fix: add a minimal `eslint.config.js` with `typescript-eslint`'s type-checked preset and at least `no-floating-promises`, `no-misused-promises`, `@typescript-eslint/no-unnecessary-condition`. Wire it into the existing CI job next to `git diff --exit-code -- dist`.
+
+Fix applied: added `eslint.config.js` — `typescript-eslint`'s parser with `projectService`, and exactly two rules, `no-floating-promises` and `no-misused-promises`, scoped to `src/` and `tests/`. `node:test` call sites are declared safe through `allowForKnownSafeCalls` instead of disabling the rule for the whole test tree, and `eslint@9`/`typescript-eslint@8` are devDependencies (the lockfile is updated). `npm run lint` runs in CI next to the committed-build check. Verified the gate fires: a scratch `src/lint-probe.ts` containing a bare `probe();` fails the lint run and was removed. Limit worth stating: an explicit `void` is the rule's sanctioned escape, so the rule would not by itself have failed the old `void handler(...)` — the bang is that `src/` now contains no `void <expression>` statement. `no-unnecessary-condition` was not enabled: this codebase is deliberately defensive at its boundaries, and that rule would flag the design rather than a defect.
 ```
 
 ### Phase 3 — Runtime/Type Boundary Validation
@@ -559,7 +568,7 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low) and P2-1 (High, the request-triggered process crash) are fixed in the commits that add this note, so the current open posture is **1 Critical, 2 High, 13 Medium, 12 Low — 28 of 34 open**.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low) and all four P2 findings (one High, two Medium, one Low — the crash, blocking proofs, the dead UI refresh, and the missing lint gate) are fixed in the commits that add this note, so the current open posture is **1 Critical, 2 High, 11 Medium, 11 Low — 25 of 34 open**.
 
 Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). One of those three — availability — is now closed.
 
@@ -568,7 +577,7 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | # | Fix | Effort | Why ranked here |
 |---|---|---|---|
 | 1 | **Authenticate and constrain the dashboard API** — loopback-only by default, shared-token check on `/api/*`, `realpath` containment on `POST /api/projects`, JSON content-type + Origin check on mutations (P4-1, P4-2, P6-6) | **M** | Blast radius is the whole host filesystem plus the ability to rewrite a project's policy file. Likelihood is “always” in the documented Docker deployment. This is the only finding where an attacker can make the security gate lie *permanently and quietly*. |
-| 2 | **Make the server crash-proof and the verdict fail-closed** — P2-1 **done**: URL parsing moved inside the `try`, `clientError` handler added, handler promise caught. Remaining: compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P2-2/P3) | **S** | Both are small diffs with enormous downside. The one-request DoS was trivially reproducible and is now closed; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
+| 2 | **Make the server crash-proof and the verdict fail-closed** — P2-1 **done** (URL parsing moved inside the `try`, `clientError` handler, caught handler promise) and P2-2 **done** (async proof children, serialised scans). Remaining: compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P3) | **S** | Both are small diffs with enormous downside. The one-request DoS was trivially reproducible and is now closed; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
 | 3 | **Stop executing repo-derived code with the CI environment** — scrub `env` for the proof child, run proofs in a child with a bounded env, or gate proofs off by default for untrusted sources; remove the “safe to run, imports nothing” claim in `src/prove.ts:13` (P6-3) | **M** | Requires a malicious repository, which is precisely the input a PR security gate accepts. `vm` is documented as not a security boundary and `env: {...process.env}` hands the child every secret the runner holds. Blast radius is CI credentials; likelihood is low but the class of attacker is exactly the one being scanned for. |
 | 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** (P6-4, P3-2, P3-3) | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
 | 5 | **Fix the publishable surface and the parsers with zero coverage** — P1-3 **done**: the phantom `main`/`types` are gone and the package is documented CLI-only. Remaining: `VERSION`, lockfile metadata (P8-2, P8-1); add pnpm/yarn/`globToRegExp`/`ignoreExpired` tests (P7-1) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
@@ -597,6 +606,9 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Test suite | `npm test` | 13 tests, 13 pass, 0 fail (~3.3 s) as reviewed |
 | Test suite (after Phase 1) | `npm test` | 15 tests, 15 pass, 0 fail (~4.3 s) — two regression tests added |
 | Phase 1 typecheck | `tsc -p tsconfig.json --noEmit` with the brands and parsers | exit 0 |
+| Lint gate | `npm run lint` | exit 0; a scratch `probe();` in `src/` fails it |
+| Async proofs | `npm test` (three generated proofs per fixture scan) | 15/15 pass, proofs still reach `proven` |
+| Scan responsiveness | two concurrent `POST /api/projects`, polling `/api/health` every 20 ms | both `201` (374 ms together); all 16 health polls `200`, worst 24 ms |
 | Corrupt config (after fix) | `scan` with a trailing comma in `shipcheck.config.json` | exit 2, names the file and position — previously fell back to defaults |
 | Missing flag value (after fix) | `serve --host`, `serve --port`, `scan -C` | exit 2, `--host needs a value` / `-C needs a value` |
 | Bad port (after fix) | `serve --port=abc`, `serve --port=99999` | exit 2, `--port must be an integer between 0 and 65535` |

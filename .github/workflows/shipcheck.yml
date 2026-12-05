@@ -36,6 +36,9 @@ jobs:
       - name: Check the committed build is current
         run: git diff --exit-code -- dist
 
+      - name: Lint
+        run: npm run lint
+
       - name: Scan
         uses: ./
         with:
