@@ -216,12 +216,13 @@ Fix applied: added `eslint.config.js` — `typescript-eslint`'s parser with `pro
 
 ### Phase 3 — Runtime/Type Boundary Validation
 
-**Coverage count: 0 of 11 external input boundaries use a schema validator (Zod/Valibot/ajv/io-ts — none is a dependency). 3 of 11 have partial hand-written field checks. This is the largest gap between "looks type-safe" and "is type-safe" in the codebase, and it is a deliberate design choice (`README` bills "no dependencies"), not an oversight — but the trade-off is paid for in exactly the wrong places (config, artifacts, OSV).**
+**Coverage count (as reviewed): 0 of 11 external input boundaries use a schema validator (Zod/Valibot/ajv/io-ts — none is a dependency). 3 of 11 have partial hand-written field checks. After this review the four boundaries below — HTTP bodies, scan artifacts, config, environment — are checked field by field by hand (P3-1–P3-4); there is still no validator dependency and `shipcheck.schema.json` is still not enforced, so the shape of every check is bespoke. This is the largest gap between "looks type-safe" and "is type-safe" in the codebase, and it is a deliberate design choice (`README` bills "no dependencies"), not an oversight — but the trade-off is paid for in exactly the wrong places (config, artifacts, OSV).**
 
 ```
-[Medium] HTTP bodies are cast before being checked, and non-object JSON becomes a 500
-File: src/server/server.ts:58-73, 155-159, 219-222
+[Medium] HTTP bodies are cast before being checked, and non-object JSON becomes a 500 (fixed after this review)
+File: src/server/server.ts:58-73, 155-159, 219-222; after the fix: `readJsonObjectBody` in the same file
 Category: Boundary Validation
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   const body = (await readBody(req)) as { path?: string };
   if (!body.path || typeof body.path !== 'string') { sendError(res, 400, 'path is required'); return; }
@@ -229,12 +230,15 @@ Evidence:
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));   // may be null, 42, [], "x"
 Why it matters: `readBody` returns `unknown` but is immediately asserted to a specific shape. A body of `null` throws `TypeError: Cannot read properties of null` on `body.path`, which the outer catch turns into a 500 (and, per P5-2, echoes the internal message). The `days` field at `:220` accepts any positive float, so `0.0001` is a valid "expiry".
 Suggested fix: one `parseBody` per endpoint: `if (typeof body !== 'object' || body === null) → 400`, then narrow `path`/`reason`/`days` and validate `days` as an integer in `[1, 3650]`. This is ~15 lines total and removes the whole `unknown`-to-`{path}` hop.
+
+Fix applied: `readJsonObjectBody()` returns the parsed body only when it is an object, so `null`, `42`, `[]` and `"x"` answer `400 expected a JSON object body` instead of throwing inside the handler and surfacing as a 500. `path` must be a non-empty string, and `days` must be a whole number ≥ 1 (clamped at 3650) or the request is a 400 — `0.5`, `"90"` and `0` are rejected, so a sub-day expiry can no longer be created by accident. Verified against a running server: all six malformed project bodies return 400, the three bad `days` values return 400, and `days: 90` → 200 followed by an unignore → 200.
 ```
 
 ```
-[Medium] `.shipcheck/last-scan.json` is trusted as `ScanResult` with zero shape checks
+[Medium] `.shipcheck/last-scan.json` is trusted as `ScanResult` with zero shape checks (fixed after this review)
 File: src/cli.ts:227-243, 275-292
 Category: Boundary Validation
+Status: FIXED after this review (by the P1-2 artifact parser) — see "Fix applied" below
 Evidence:
   const result = await readJson<ScanResult>(scanPath);
   ...
@@ -243,12 +247,15 @@ Evidence:
     ? candidates.filter((c) => filters.some((filter) => c.findingId.startsWith(filter)))
 Why it matters: the artifact is a plain file on disk that any process in the repo (or a modified CI step, or a stale `dist/` pairing) can rewrite. `findingId.startsWith` on a missing field throws; worse, `finding.severity` and `finding.status` are taken from the file verbatim (`applyPolicy` at `src/cli.ts:254` recomputes only `ignored`/`baseline`/`blocking`), so deleting findings or downgrading a severity inside the artifact yields a SHIP that `shipcheck prove` then faithfully re-renders into `SECURITY.md`.
 Suggested fix: validate before use — `schemaVersion === 1`, `Array.isArray(findings)`, `verdict.status ∈ {'SHIP','NOT YET'}`, and reject (exit 2) otherwise. Better: recompute `verdict` from `findings` + config in `proveCommand` rather than trusting the stored one (it partly does this, but only after `applyPolicy` on untrusted data).
+
+Fix applied: `readScanArtifact`/`parseScanResult` (P1-2) now validate the file before either command touches it — `schemaVersion === 1`, a project object with `name`/`path`, a SHIP / NOT YET verdict, an array of findings carrying the fields the renderer dereferences, and array `scanners`/`proofCandidates` — and exit 2 naming the file otherwise. `proveCommand` already recomputed `ignored`/`baseline`/`blocking` and then the whole verdict from findings + config, so what remains is trust in the findings themselves. Residual, stated deliberately: anyone who can write `.shipcheck/last-scan.json` can still weaken a finding's `severity` or `status`, because the artifact is an input by design; closing that needs tamper-evident artifacts (a signature over the scan), not more parsing.
 ```
 
 ```
-[Medium] Config values are coerced per-key, but unknown keys, wrong types and stale fields pass silently
-File: src/config.ts:88-117 (`loadConfig`), 152-162 (`ignoreExpired`)
+[Medium] Config values are coerced per-key, but unknown keys, wrong types and stale fields pass silently (fixed after this review)
+File: src/config.ts:88-117 (`loadConfig`), 152-162 (`ignoreExpired`); after the fix: `reportConfigProblems` and the `problems` collector in `loadConfig`
 Category: Boundary Validation
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   for (const key of Object.keys(defaults) as Array<keyof typeof defaults>) {
     const value = raw.scan?.[key];
@@ -256,15 +263,20 @@ Evidence:
   }
 Why it matters: this is better than a cast (it rejects `"yes"` for a boolean), but an unrecognised key such as `policy.blockon` (typo, wrong case) is dropped with no diagnostic, and the schema's `additionalProperties: false` is never enforced. `minSeverity: "High"` (capitalised) is silently discarded because `'High' in severityRank` is false. For a policy file, silent acceptance of a typo is a policy bypass.
 Suggested fix: collect rejected keys and emit a scanner-level `error` (or at minimum a stderr warning naming file + key). Enforce `shipcheck.schema.json` with ajv at load time; the schema already exists and is written for exactly this.
+
+Fix applied: `loadConfig` collects problems while merging and writes each one to stderr, prefixed with the file the operator edits: unknown top-level/`scan`/`policy` keys, a value of the wrong type (naming the expected type and the default that was kept), non-severity entries in `blockOn`, a `minSeverity` that is not a severity, and ignore rules with no written reason. A valid config still produces no output at all (verified: 0 bytes on stderr). `ajv` enforcement was not added — this repo deliberately ships one runtime dependency, and the warning closes the silent-bypass failure mode the finding is about. Observed: `policy.blockon` prints `shipcheck: shipcheck.config.json: unknown key "policy.blockon" — ignored`, and `minSeverity: "High"` prints `is not a severity ("High") — kept "low"`.
 ```
 
 ```
-[Low] Environment variables are parsed with `Number()` / `String()` and never validated
-File: src/server/server.ts (host/port from `SHIPCHECK_HOST`/`SHIPCHECK_PORT`), src/cli.ts (persist + serveCommand), src/server/server.ts:75 (`SHIPCHECK_OFFLINE`)
+[Low] Environment variables are parsed with `Number()` / `String()` and never validated (fixed after this review)
+File: src/server/server.ts (host/port from `SHIPCHECK_HOST`/`SHIPCHECK_PORT`), src/cli.ts (persist + serveCommand), src/server/server.ts:75 (`SHIPCHECK_OFFLINE`); after the fix: `envFlag`/`envPort`/`validateEnvironment` in `src/util.ts`
 Category: Boundary Validation
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `const port = Number(flags.port ?? process.env.SHIPCHECK_PORT ?? 4173);`
 Why it matters: `SHIPCHECK_PORT=4173abc` yields `NaN` and an opaque `ERR_SOCKET_BAD_PORT` throw at listen; `SHIPCHECK_OFFLINE=""` (set by `docker-compose.yml:19` by default) is `Boolean("")` → `false`, which happens to be correct, but `SHIPCHECK_OFFLINE="0"` is `true` — the inverse of the obvious reading. Config-by-string-boolean is a recurring source of "the audit quietly didn't run".
 Suggested fix: a `readEnv` helper with explicit boolean parsing (`'1'|'true'|'yes'`) and integer bounds, applied once at process start, failing with exit 2 and a named variable.
+
+Fix applied: `envFlag()` reads booleans from an explicit vocabulary (`1/true/yes/on` versus `0/false/no/off`), so `SHIPCHECK_OFFLINE=0` is `false` instead of the old `Boolean('0')` → `true`; `envPort()` bounds `SHIPCHECK_PORT` to 0–65535. Both throw an error naming the variable, and `validateEnvironment()` runs once at the top of `main`, so `SHIPCHECK_PORT=4173abc` and `SHIPCHECK_OFFLINE=maybe` exit 2 with `✗ SHIPCHECK_PORT must be an integer between 0 and 65535, got "4173abc"` before any work starts. The dashboard's own offline flag and the debug stack-trace switch use the same parser. Empty still means unset, which is what `docker-compose.yml` passes, so the container default is unchanged.
 ```
 
 ### Phase 4 — Framework & Runtime-Specific
@@ -568,7 +580,7 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low) and all four P2 findings (one High, two Medium, one Low — the crash, blocking proofs, the dead UI refresh, and the missing lint gate) are fixed in the commits that add this note, so the current open posture is **1 Critical, 2 High, 11 Medium, 11 Low — 25 of 34 open**.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low) and all four P3 findings (three Medium, one Low) are fixed in the commits that add this note, so the current open posture is **1 Critical, 2 High, 8 Medium, 10 Low — 21 of 34 open**.
 
 Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). One of those three — availability — is now closed.
 
@@ -579,7 +591,7 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | 1 | **Authenticate and constrain the dashboard API** — loopback-only by default, shared-token check on `/api/*`, `realpath` containment on `POST /api/projects`, JSON content-type + Origin check on mutations (P4-1, P4-2, P6-6) | **M** | Blast radius is the whole host filesystem plus the ability to rewrite a project's policy file. Likelihood is “always” in the documented Docker deployment. This is the only finding where an attacker can make the security gate lie *permanently and quietly*. |
 | 2 | **Make the server crash-proof and the verdict fail-closed** — P2-1 **done** (URL parsing moved inside the `try`, `clientError` handler, caught handler promise) and P2-2 **done** (async proof children, serialised scans). Remaining: compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P3) | **S** | Both are small diffs with enormous downside. The one-request DoS was trivially reproducible and is now closed; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
 | 3 | **Stop executing repo-derived code with the CI environment** — scrub `env` for the proof child, run proofs in a child with a bounded env, or gate proofs off by default for untrusted sources; remove the “safe to run, imports nothing” claim in `src/prove.ts:13` (P6-3) | **M** | Requires a malicious repository, which is precisely the input a PR security gate accepts. `vm` is documented as not a security boundary and `env: {...process.env}` hands the child every secret the runner holds. Blast radius is CI credentials; likelihood is low but the class of attacker is exactly the one being scanned for. |
-| 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** (P6-4, P3-2, P3-3) | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
+| 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** — P3-2/P3-3 **done** (artifact validation, config problems now named on stderr). Remaining: P6-4 | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
 | 5 | **Fix the publishable surface and the parsers with zero coverage** — P1-3 **done**: the phantom `main`/`types` are gone and the package is documented CLI-only. Remaining: `VERSION`, lockfile metadata (P8-2, P8-1); add pnpm/yarn/`globToRegExp`/`ignoreExpired` tests (P7-1) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
 
 ## 7. What's Done Well
@@ -589,7 +601,7 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 - **Every SQL statement is parameterized.** All DB access goes through `prepare(...).run/get/all` with bound parameters (`src/store/db.ts`); there is no string concatenation into SQL anywhere in the repo. `SQL_CALLEE` detection in the scanner would find nothing in this codebase — correctly.
 - **No command-injection surface.** All subprocess use is `execFileSync`/`spawn` with argument arrays and no `shell: true` (checked across `src/`), including the git history walk and the `node --test` proof runner.
 - **XSS discipline in the dashboard.** `web/app.js` routes every interpolated value through `escapeHtml` before `innerHTML` — including error text, file paths, snippets, evidence detail and proof transcripts. I could not find an unescaped interpolation. Matches the `sast/xss-innerhtml` rule the tool ships.
-- **Fail-closed on scanner failure is implemented, not aspirational.** `src/verdict.ts:118-135` converts a failed scanner into a blocking reason; a shallow clone is reported as `error` rather than a pass (`src/scan/secrets.ts:633-645`); the SCA unreachable-OSV path is asserted by a test (`tests/scan.test.ts:217-233`). This is the single best design decision in the codebase — the same principle needs to extend to truncation (P2-2 residual) and config parsing (P3-2).
+- **Fail-closed on scanner failure is implemented, not aspirational.** `src/verdict.ts:118-135` converts a failed scanner into a blocking reason; a shallow clone is reported as `error` rather than a pass (`src/scan/secrets.ts:633-645`); the SCA unreachable-OSV path is asserted by a test (`tests/scan.test.ts:217-233`). This is the single best design decision in the codebase — the same principle now covers config parsing (P3-2/P3-3) and still needs to extend to truncation.
 - **Secret redaction is enforced end-to-end and tested.** `redactSecret` is applied to snippets, evidence, history findings and report rendering, and `tests/scan.test.ts:64-65` asserts the literal never appears. Credentials are never validated against the provider — a deliberate and correct ethical/security choice documented in `CHANGELOG.md`.
 - **Static-file serving containment is correct.** `src/server/server.ts:88` resolves and then checks `startsWith(root + sep)`, and the traversal attempt is covered by a test (`tests/scan.test.ts:270-271`). Compare with the missing containment on `/api/projects` — the correct pattern already exists in the file.
 - **Proof sandbox hygiene, given the premise.** Harnesses are generated (not hand-written), live under `.shipcheck/proofs/`, use `vm` with a 250 ms timeout, spawn with a 20 s timeout, and `NODE_TEST_CONTEXT`/`NODE_OPTIONS` are stripped (`src/prove.ts:247-251`). The *premise* is wrong (P6-3), but the surrounding care is evident.
@@ -609,6 +621,10 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Lint gate | `npm run lint` | exit 0; a scratch `probe();` in `src/` fails it |
 | Async proofs | `npm test` (three generated proofs per fixture scan) | 15/15 pass, proofs still reach `proven` |
 | Scan responsiveness | two concurrent `POST /api/projects`, polling `/api/health` every 20 ms | both `201` (374 ms together); all 16 health polls `200`, worst 24 ms |
+| HTTP body boundary | `null`, `42`, `[]`, `"x"`, `{}`, `{"path":42}` to `POST /api/projects` | all `400`, none `500` |
+| Ignore body boundary | `days` of `0.5`, `"90"`, `0`, then `90`, then unignore | `400`, `400`, `400`, `200`, `200` |
+| Config diagnostics | config with unknown and mistyped keys | six warnings on stderr naming file and key; a valid config emits 0 bytes |
+| Environment parsing | `SHIPCHECK_PORT=4173abc`, `SHIPCHECK_OFFLINE=maybe`, `SHIPCHECK_OFFLINE=0` | exit 2, exit 2, exit 0 — each bad value named |
 | Corrupt config (after fix) | `scan` with a trailing comma in `shipcheck.config.json` | exit 2, names the file and position — previously fell back to defaults |
 | Missing flag value (after fix) | `serve --host`, `serve --port`, `scan -C` | exit 2, `--host needs a value` / `-C needs a value` |
 | Bad port (after fix) | `serve --port=abc`, `serve --port=99999` | exit 2, `--port must be an integer between 0 and 65535` |

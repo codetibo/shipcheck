@@ -1,11 +1,11 @@
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
-import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig } from '../config.js';
 import { runScan } from '../scan/index.js';
 import { getProject, getScan, listProjects, recordScan, dashboardSummary, } from '../store/db.js';
+import { envFlag, isJsonObject } from '../util.js';
 import { asFindingId, asProjectId, asScanId } from '../types.js';
 import { pathExists } from '../util.js';
 const CONTENT_TYPES = {
@@ -71,10 +71,19 @@ async function readBody(req) {
         throw new Error('invalid JSON body');
     }
 }
+/**
+ * `readBody` returns `unknown`; every endpoint needs an object. Returning `null`
+ * lets the caller answer 400 instead of asserting and throwing on a body of
+ * `null`, `42` or `[]` — which used to surface as a 500.
+ */
+async function readJsonObjectBody(req) {
+    const body = await readBody(req);
+    return isJsonObject(body) ? body : null;
+}
 async function scanProject(root) {
     return runScan({
         root,
-        offline: Boolean(process.env.SHIPCHECK_OFFLINE),
+        offline: envFlag('SHIPCHECK_OFFLINE') === true,
         updateBaseline: false,
         ignoreBaseline: false,
         log: () => { },
@@ -154,12 +163,17 @@ export async function startServer(options) {
                 return;
             }
             if (pathname === '/api/projects' && method === 'POST') {
-                const body = (await readBody(req));
-                if (!body.path || typeof body.path !== 'string') {
+                const body = await readJsonObjectBody(req);
+                if (body === null) {
+                    sendError(res, 400, 'expected a JSON object body');
+                    return;
+                }
+                const requestedPath = body.path;
+                if (typeof requestedPath !== 'string' || requestedPath.length === 0) {
                     sendError(res, 400, 'path is required');
                     return;
                 }
-                const projectRoot = path.resolve(body.path);
+                const projectRoot = path.resolve(requestedPath);
                 const stat = await fs.stat(projectRoot).catch(() => null);
                 if (!stat?.isDirectory()) {
                     sendError(res, 400, `not a directory: ${projectRoot}`);
@@ -214,14 +228,25 @@ export async function startServer(options) {
                     sendError(res, 404, 'finding not found');
                     return;
                 }
-                const body = (await readBody(req));
+                const body = await readJsonObjectBody(req);
+                if (body === null) {
+                    sendError(res, 400, 'expected a JSON object body');
+                    return;
+                }
                 const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
                 if (reason.length < 4) {
                     sendError(res, 400, 'a written reason of at least 4 characters is required');
                     return;
                 }
+                let days;
+                if (body.days !== undefined) {
+                    if (typeof body.days !== 'number' || !Number.isInteger(body.days) || body.days < 1) {
+                        sendError(res, 400, 'days must be a whole number between 1 and 3650');
+                        return;
+                    }
+                    days = Math.min(3650, body.days);
+                }
                 const config = await loadConfig(scan.project.path);
-                const days = typeof body.days === 'number' && body.days > 0 ? Math.min(3650, body.days) : undefined;
                 const expires = days ? new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10) : undefined;
                 config.policy.ignore.push({
                     rules: [finding.ruleId],

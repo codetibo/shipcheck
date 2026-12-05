@@ -75,13 +75,25 @@ function readScanSetting(scan, key, value) {
             return;
     }
 }
+const KNOWN_TOP_LEVEL_KEYS = new Set(['$schema', 'version', 'project', 'scan', 'policy']);
+const KNOWN_POLICY_KEYS = new Set(['blockOn', 'suspectedBlocks', 'minSeverity', 'ignore']);
+/** Name every config problem on stderr, prefixed with the file the operator edits. */
+function reportConfigProblems(file, problems) {
+    if (problems.length === 0)
+        return;
+    const relative = path.relative(process.cwd(), file);
+    const label = relative && !relative.startsWith('..') ? relative : file;
+    for (const problem of problems) {
+        process.stderr.write(`shipcheck: ${label}: ${problem}\n`);
+    }
+}
 function stringList(value) {
     if (!Array.isArray(value))
         return undefined;
     const list = value.filter((entry) => typeof entry === 'string');
     return list.length > 0 ? list : undefined;
 }
-function coercePolicy(input) {
+function coercePolicy(input, problems) {
     const policy = {
         ...DEFAULT_POLICY,
         ignore: [],
@@ -89,26 +101,56 @@ function coercePolicy(input) {
     };
     if (!input)
         return policy;
-    const blockOn = input.blockOn;
-    if (Array.isArray(blockOn)) {
-        const valid = blockOn.filter((s) => typeof s === 'string' && isSeverity(s));
-        if (valid.length)
-            policy.blockOn = valid;
+    for (const key of Object.keys(input)) {
+        if (!KNOWN_POLICY_KEYS.has(key))
+            problems.push(`unknown key "policy.${key}" — ignored`);
     }
-    if (typeof input.suspectedBlocks === 'boolean')
+    const blockOn = input.blockOn;
+    if (blockOn !== undefined) {
+        if (!Array.isArray(blockOn)) {
+            problems.push('"policy.blockOn" should be an array of severities — kept the default');
+        }
+        else {
+            const valid = blockOn.filter((s) => typeof s === 'string' && isSeverity(s));
+            const rejected = blockOn.filter((s) => !(typeof s === 'string' && isSeverity(s)));
+            if (rejected.length > 0) {
+                problems.push(`"policy.blockOn" has unknown severities ${JSON.stringify(rejected)} — ignored`);
+            }
+            if (valid.length)
+                policy.blockOn = valid;
+        }
+    }
+    if (typeof input.suspectedBlocks === 'boolean') {
         policy.suspectedBlocks = input.suspectedBlocks;
-    if (typeof input.minSeverity === 'string' && isSeverity(input.minSeverity)) {
-        policy.minSeverity = input.minSeverity;
+    }
+    else if (input.suspectedBlocks !== undefined) {
+        problems.push('"policy.suspectedBlocks" should be a boolean — kept the default');
+    }
+    // `"High"` used to be dropped without a word, which reads as "the strictest
+    // policy I typed is in force" when it is not.
+    const minSeverity = input.minSeverity;
+    if (typeof minSeverity === 'string' && isSeverity(minSeverity)) {
+        policy.minSeverity = minSeverity;
+    }
+    else if (minSeverity !== undefined) {
+        problems.push(`"policy.minSeverity" is not a severity (${JSON.stringify(minSeverity)}) — kept "${policy.minSeverity}"`);
     }
     const ignore = input.ignore;
-    if (Array.isArray(ignore)) {
+    if (ignore !== undefined && !Array.isArray(ignore)) {
+        problems.push('"policy.ignore" should be an array of rules — ignored');
+    }
+    else if (Array.isArray(ignore)) {
         const rules = [];
-        for (const entry of ignore) {
-            if (!isJsonObject(entry))
+        for (const [index, entry] of ignore.entries()) {
+            if (!isJsonObject(entry)) {
+                problems.push(`"policy.ignore[${index}]" is not an object — ignored`);
                 continue;
+            }
             // An ignore without a written reason is not a policy, it is a mute button.
-            if (typeof entry.reason !== 'string')
+            if (typeof entry.reason !== 'string') {
+                problems.push(`"policy.ignore[${index}]" has no written reason — ignored`);
                 continue;
+            }
             const rule = { reason: entry.reason };
             const paths = stringList(entry.paths);
             const patterns = stringList(entry.rules);
@@ -120,6 +162,9 @@ function coercePolicy(input) {
                 rule.author = entry.author;
             if (typeof entry.expires === 'string')
                 rule.expires = entry.expires;
+            else if (entry.expires !== undefined) {
+                problems.push(`"policy.ignore[${index}].expires" should be a date string — the rule stays permanent`);
+            }
             rules.push(rule);
         }
         policy.ignore = rules;
@@ -141,19 +186,40 @@ export async function loadConfig(root) {
     if (parsed.version !== undefined && parsed.version !== 1) {
         throw new JsonFileError(configPath, `declares version ${JSON.stringify(parsed.version)}; this build understands version 1`);
     }
+    // Typos keep working, but they are named on stderr: a silently dropped
+    // `policy.blockon` is a policy bypass, not a convenience.
+    const problems = [];
+    for (const key of Object.keys(parsed)) {
+        if (!KNOWN_TOP_LEVEL_KEYS.has(key))
+            problems.push(`unknown key "${key}" — ignored`);
+    }
     const defaults = scanConfigDefaults();
     const scan = { ...defaults };
     if (parsed.scan !== undefined) {
         const scanRaw = jsonObject(parsed.scan, configPath);
+        for (const key of Object.keys(scanRaw)) {
+            if (!(key in defaults))
+                problems.push(`unknown key "scan.${key}" — ignored`);
+        }
         for (const key of Object.keys(defaults)) {
             const value = scanRaw[key];
-            if (value !== undefined && typeof value === typeof defaults[key]) {
-                readScanSetting(scan, key, value);
+            if (value === undefined)
+                continue;
+            const expected = Array.isArray(defaults[key]) ? 'array' : typeof defaults[key];
+            const actual = Array.isArray(value) ? 'array' : typeof value;
+            if (expected !== actual) {
+                problems.push(`"scan.${key}" should be ${expected}, got ${actual} — kept the default`);
+                continue;
             }
+            readScanSetting(scan, key, value);
         }
     }
-    const policy = coercePolicy(parsed.policy === undefined ? undefined : jsonObject(parsed.policy, configPath));
+    const policy = coercePolicy(parsed.policy === undefined ? undefined : jsonObject(parsed.policy, configPath), problems);
+    if (parsed.project !== undefined && typeof parsed.project !== 'string') {
+        problems.push('"project" should be a string — using the detected name');
+    }
     const resolvedProject = typeof parsed.project === 'string' && parsed.project.trim() ? parsed.project.trim() : project;
+    reportConfigProblems(configPath, problems);
     return {
         version: 1,
         project: resolvedProject,

@@ -21,11 +21,14 @@ import { startServer } from './server/server.js';
 import type { ScanResult, Severity } from './types.js';
 import {
   color,
+  envFlag,
+  envPort,
   parseArgs,
   plural,
   SEVERITY_COLOR,
   severityBar,
   truncate,
+  validateEnvironment,
 } from './util.js';
 
 const VERSION = '0.1.0';
@@ -394,7 +397,7 @@ async function registerProject(
   log(`scanning ${root}`);
   const result = await runScan({
     root,
-    offline: Boolean(process.env.SHIPCHECK_OFFLINE),
+    offline: envFlag('SHIPCHECK_OFFLINE') === true,
     updateBaseline: false,
     ignoreBaseline: false,
     log: () => {},
@@ -433,7 +436,7 @@ async function serveCommand(
   explicitTarget: boolean,
 ): Promise<number> {
   const host = String(flags.host ?? process.env.SHIPCHECK_HOST ?? '127.0.0.1');
-  const rawPort = flags.port ?? process.env.SHIPCHECK_PORT ?? 4173;
+  const rawPort = flags.port ?? envPort('SHIPCHECK_PORT') ?? 4173;
   const port = Number(rawPort);
   // A port with no value used to become 1 and a non-number became NaN; both
   // surfaced later as an unrelated listen failure.
@@ -495,6 +498,15 @@ async function serveCommand(
 /* ------------------------------------------------------------------- main */
 
 async function main(): Promise<number> {
+  // Environment is configuration too: validate it once, up front, so a bad value
+  // is reported with the variable's name instead of as a listen/scan mystery.
+  try {
+    validateEnvironment();
+  } catch (error) {
+    console.error(`${color.red('✗')} ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
+
   const parsed = parseArgs(process.argv.slice(2));
   const flags = parsed.flags;
   if (flags.help || parsed.command === 'help') {
@@ -551,7 +563,7 @@ main()
     console.error('');
     console.error(color.red('shipcheck failed:'));
     console.error(error instanceof Error ? error.message : String(error));
-    if (process.env.SHIPCHECK_DEBUG) {
+    if (envFlag('SHIPCHECK_DEBUG') === true) {
       console.error(error instanceof Error ? error.stack : '');
     }
     process.exitCode = 2;

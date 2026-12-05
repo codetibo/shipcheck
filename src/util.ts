@@ -386,6 +386,51 @@ export function parseArgs(argv: string[]): ParsedArgs {
   return { command, positionals, flags, errors };
 }
 
+/* --------------------------------------------------------------------- env */
+
+const ENV_TRUE = new Set(['1', 'true', 'yes', 'on']);
+const ENV_FALSE = new Set(['0', 'false', 'no', 'off']);
+
+/** A malformed environment variable, reported with the variable's name. */
+export class EnvError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EnvError';
+  }
+}
+
+/**
+ * Read a boolean env var from an explicit vocabulary. `Boolean('0')` is `true`,
+ * which silently inverts an intent like `SHIPCHECK_OFFLINE=0`. Empty means unset.
+ */
+export function envFlag(name: string, env: NodeJS.ProcessEnv = process.env): boolean | undefined {
+  const raw = env[name];
+  if (raw === undefined) return undefined;
+  const value = raw.trim().toLowerCase();
+  if (value === '') return undefined;
+  if (ENV_TRUE.has(value)) return true;
+  if (ENV_FALSE.has(value)) return false;
+  throw new EnvError(`${name} must be 1/true/yes/on or 0/false/no/off, got ${JSON.stringify(raw)}`);
+}
+
+/** Read an integer env var bounded to a port; empty means unset. */
+export function envPort(name: string, env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new EnvError(`${name} must be an integer between 0 and 65535, got ${JSON.stringify(raw)}`);
+  }
+  return port;
+}
+
+/** Check every variable the tool reads once, at start-up, so the failure names it. */
+export function validateEnvironment(env: NodeJS.ProcessEnv = process.env): void {
+  envFlag('SHIPCHECK_OFFLINE', env);
+  envFlag('SHIPCHECK_DEBUG', env);
+  envPort('SHIPCHECK_PORT', env);
+}
+
 /* --------------------------------------------------------------------- git */
 
 function git(root: string, args: string[]): string | null {
