@@ -1,0 +1,584 @@
+# Forensic code review — shipcheck
+
+Reviewer: static-analysis audit of the working tree as captured (branch `main`, package version 0.1.2).
+Environment used: Node v24.21.0. Checks actually run: `tsc -p tsconfig.json --noEmit` (exit 0), `npm test` (13/13 pass), plus two targeted runtime probes described in findings P2-1 and P4-2. Nothing outside this repository was read.
+
+---
+
+## 1. Executive Summary
+
+TypeScript discipline in the *application* code is genuinely good — `strict` is on, there is not a single `as any` or `@ts-ignore` in `src/`, and boundary values are narrowed with hand-written `typeof` checks rather than smuggled through. The problem is not type laxity, it is that the type system is being used as the security model. The tool's two most privileged surfaces — the dashboard HTTP API and the dynamic proof runner — take input that is fully attacker-controlled in the workflows the product advertises (a container published on `0.0.0.0`, and CI scanning a fork PR) and assume a trusted operator instead. I confirmed two of those defects at runtime: one HTTP request with a malformed `Host` header terminates the process, and a state-changing endpoint accepts a `text/plain` cross-site request.
+
+Separately, the verdict logic has holes that produce exactly the failure this product exists to prevent: `minSeverity` removes findings from the blocking calculation, scan truncation and file-skip counts never reach the verdict, and a malformed config file silently reverts to default policy. A repository can therefore be reported SHIP while configured, or while large parts of it were never read.
+
+The published package metadata is also wrong: `main` and `types` point at files that do not exist and `declaration` is off, so the npm artifact is a working CLI but not an importable library. Calibrated verdict: **not mergeable as a security product at v0.1.x without items 1–4 of the priority list below**; the scanning engine itself is better than the average heuristic scanner and is worth keeping.
+
+---
+
+## 2. System Map
+
+**Shape.** Single package, no monorepo, no workspaces. ESM (`"type": "module"`), Node `>=24` required. Ships three deliverables from one tree: a CLI (`bin.shipcheck` → `dist/src/cli.js`), a GitHub composite Action (`action.yml`, runs the committed `dist/`), and an HTTP dashboard (`shipcheck serve`, vanilla `web/app.js` served by `node:http`).
+
+**Build / test.**
+- `tsc` only — no bundler, no swc/esbuild/Vite. `tsconfig.build.json` extends the root config and excludes `tests/`.
+- Test runner: `node:test`, compiled first (`npm test` = build → `tsc -p tsconfig.json` → `node --test dist/tests/*.test.js`). 13 tests, all passing.
+- `dist/` is committed on purpose; CI enforces freshness with `git diff --exit-code -- dist` (`.github/workflows/shipcheck.yml:36-37`).
+- No ESLint, no Prettier, no lint step anywhere (verified: no `.eslintrc*` / `eslint.config.*` / `.prettierrc*`).
+
+**Type-checking posture (verbatim baseline).** `tsconfig.json`:
+
+```jsonc
+"strict": true,
+"noImplicitOverride": true,
+"noUnusedLocals": false,
+"skipLibCheck": true,
+"esModuleInterop": true,
+"resolveJsonModule": true,
+"forceConsistentCasingInFileNames": true,
+"declaration": false,
+"sourceMap": false,
+"types": ["node"]
+```
+
+`strict` is on, so `strictNullChecks` and `noImplicitAny` are on. `noUncheckedIndexedAccess` is **absent**, `exactOptionalPropertyTypes` is **absent**, `noUnusedLocals` is off, `declaration` is off.
+
+**Dependencies.** One runtime dependency (`typescript@^5.7.2`, used for AST parsing in `src/scan/sast.ts` and transpiling proof harnesses) and one dev dependency (`@types/node`). No Zod/Valibot/ajv/io-ts at runtime; `shipcheck.schema.json` exists but is documentation only — nothing loads it (verified: no reference to the schema file from `src/`).
+
+**Trust boundaries (this is what the review turns on).**
+
+| Boundary | Entry | Validated at runtime? |
+|---|---|---|
+| CLI argv | `parseArgs` (`src/util.ts:325-367`) | hand-rolled, no schema |
+| Config file JSON | `loadConfig` (`src/config.ts:88-117`) | per-key `typeof` coercion; parse failure silent |
+| `.shipcheck/last-scan.json` | `src/cli.ts:229`, `:278` | none — `as ScanResult` |
+| HTTP bodies | `src/server/server.ts:58-73`, `:155`, `:219` | field-by-field `typeof`, no content-type check |
+| HTTP path params | regex captures, `server.ts` | used as SQL bind params only |
+| Env vars | `SHIPCHECK_*`, 6 sites | none |
+| Scanned repo contents | every scanner | n/a — this *is* untrusted input |
+| OSV HTTP responses | `src/scan/sca.ts` | none — cast to `OsvVuln` |
+| SQLite rows | `src/store/db.ts` | none — 7 double casts |
+| `git log -p` output | `src/scan/secrets.ts` | hand-parsed, guarded |
+
+**Data flow.** `walkFiles` → scanners (`secrets`/`sast`/`sca`/`iac`) → `Finding[]` → `applyPolicy` (ignores + baseline) → `runProofs` (may mutate `status`) → `computeVerdict` → artifacts (`SECURITY.md`, `.shipcheck/findings.md`, `.shipcheck/last-scan.json`, SQLite). Trust is *assumed to increase* along that chain: the least-validated data (scanner findings, repo config) ends up in the artifact a human reads to approve a release.
+
+---
+
+## 3. Findings by Phase
+
+### Phase 1 — Type System Integrity
+
+```
+[Medium] Every database read is an unchecked double assertion
+File: src/store/db.ts:105, 111, 114, 150, 170, 186, 200
+Category: Type Safety / Boundary
+Evidence:
+  const projects = store.db.prepare('SELECT * FROM projects ORDER BY updated_at DESC').all() as unknown as ProjectRow[];
+  .get(project.id) as unknown as Omit<ScanRow, 'report'> | undefined;
+Why it matters: `as unknown as X` tells the compiler "I have verified this shape" when nothing has. The failure mode is not hypothetical: `listProjects` reads `project.name`, `project.path`, `latest.blocking`, `latest.score` and feeds them into JSON responses and the UI. A schema migration that renames `blocking` (or a hand-edited DB) yields `undefined` counts that render as `0 blocking` in the dashboard — a security dashboard silently reporting zero.
+Suggested fix: define one row mapper per table (`function toProjectSummary(row: unknown): ProjectSummary`) that reads through `Record<string, unknown>` with explicit `typeof` checks and throws on mismatch, then cast once at that single point. `node:sqlite` returns objects, so this is ~30 lines and removes all 7 double casts.
+```
+
+```
+[Medium] `readJson<T>` is a cast, not a parser, and it swallows parse failures
+File: src/util.ts:423-429 (used at src/config.ts:92, src/cli.ts:229, src/cli.ts:278, src/scan/index.ts:34)
+Category: Type Safety / Boundary Validation
+Evidence:
+  export async function readJson<T>(file: string): Promise<T | null> {
+    try { return JSON.parse(await fs.readFile(file, 'utf8')) as T; }
+    catch { return null; }
+  }
+Why it matters: one helper is the sole validation layer for the config file, the baseline, and the scan artifacts. It cannot distinguish "file absent" from "file corrupt" from "file has the wrong shape", and returns `null` for all three. Concretely: a trailing comma in `shipcheck.config.json` deletes every `policy.ignore` rule and resets `blockOn` to `['critical','high']` with no warning, and `shipcheck prove` will `TypeError` on a scan file written by an older schema (`c.findingId.startsWith` at `src/cli.ts:241` on `undefined`).
+Suggested fix: split into `readJsonFile` (throws on syntax error with path + position) and per-artifact parsers that validate required keys and `schemaVersion`. Treat "config unparseable" as a scanner-level `error` so the verdict cannot be SHIP (the machinery for that already exists — see `src/verdict.ts:118-135`).
+```
+
+```
+[Medium] The published package's entry points do not exist
+File: package.json:10-11, tsconfig.json:16
+Category: Packaging / API surface
+Evidence:
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "declaration": false,
+Why it matters: there is no `src/index.ts` (verified) and `dist/src/index.js` / `dist/src/index.d.ts` are not produced (verified). `import shipcheck from 'shipcheck'` fails at resolution; TypeScript consumers get "could not find a declaration file". Since `bin` works, the breakage is invisible to the CLI path that CI exercises — this is a shipped defect in the npm artifact only. `"types"` also advertises a `.d.ts` that `declaration: false` guarantees will never be emitted.
+Suggested fix: either add `src/index.ts` exporting the intended public API and a `tsconfig.build.json` with `"declaration": true, "declarationMap": true`, or delete `main`/`types` and document the package as CLI-only (`"packageManager"`-style intent is fine in `README`).
+```
+
+```
+[Low] Untyped CLI flag bag is stringified blindly at every consumer
+File: src/util.ts:325-367 (`parseArgs`), consumers in src/cli.ts (serveCommand / reportCommand / scanCommand)
+Category: Type Safety
+Evidence:
+  flags[body] = argv[++i]!;          // non-null assertion on a possibly absent argv
+  const host = String(flags.host ?? process.env.SHIPCHECK_HOST ?? '127.0.0.1');
+Why it matters: `parseArgs` returns `Record<string, string | boolean>` and every consumer re-derives types with `typeof`/`Number`/`String`. `shipcheck serve --host` with no value parses as `flags.host === true`, and `String(true)` binds the server to the hostname `"true"` (ENOTFOUND at listen time, exit 2 with a confusing message). `--port` with no value becomes `1` via `Number(true)`.
+Suggested fix: a small typed command spec (`{ host: { type: 'string', default: '127.0.0.1' }, port: { type: 'number', min: 0, max: 65535 } }`) resolved in `parseArgs` and returned as a discriminated union per command. The non-null assertion at the bottom of the parse loop is the tell that the current shape is under-specified.
+```
+
+```
+[Low] No nominal typing on identifiers that are routinely passed adjacently
+File: src/server/server.ts:183-281, src/store/db.ts:143-205, src/types.ts:82-140
+Category: Type Safety / Structural typing
+Evidence:
+  const ignoreMatch = /^\/api\/scans\/([^/]+)\/findings\/([^/]+)\/ignore$/.exec(pathname);
+  const scan = getScan(options.store, ignoreMatch[1]!);
+  const finding = findingFrom(scan, ignoreMatch[2]!);
+Why it matters: `projectId`, `scanId` and `findingId` are all bare `string`, so `getScan(store, findingId)` compiles. The ignore/unignore routes take two adjacent positional ids; a swap is a silent 404 today, but the same pattern at `saveConfig(scan.project.path, …)` (`:235`, `:276`) is a write against a path derived from a client-supplied project. Branded types (`type ScanId = string & { readonly __brand: 'ScanId' }`) would have caught the class of mistake at compile time and cost nothing at runtime.
+Suggested fix: brand the three id types at their construction sites (`projectId()`, `recordScan()`, `fingerprint()`), keep them as `string` on the wire.
+```
+
+### Phase 2 — Async, Concurrency & Control Flow
+
+```
+[High] One malformed request kills the dashboard process (verified)
+File: src/server/server.ts:121-126 (and 290-292)
+Category: Async / Resilience
+Evidence:
+  const handler = async (req, res) => {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);   // line 123, outside try
+    ...
+    try {                                                                            // line 125
+  ...
+  const server = http.createServer((req, res) => { void handler(req, res); });        // line 291
+Verification: started `startServer`, sent `GET / HTTP/1.1` + `Host: a b` over a raw socket. Result: no response on the connection, and the process exited with code 1:
+  TypeError: Invalid URL
+      at new URL (node:internal/url:895:25)
+      at handler (.../dist/src/server/server.js:98:21) { code: 'ERR_INVALID_URL', base: 'http://a b' }
+Why it matters: `void handler(...)` discards the rejection, and Node's default `--unhandled-rejections=throw` turns it into process death. Any unauthenticated client that can reach the port (see P4-1: docker-compose publishes it on `0.0.0.0:4173`) takes the security dashboard down with a single header. Everything the tool is supposed to report on becomes unavailable exactly when it is needed.
+Suggested fix: move URL construction inside the `try` and respond 400 on `ERR_INVALID_URL`; attach `server.on('clientError', …)`; and make the top-level wrapper `void handler(...).catch((e) => sendError(res, 500, 'internal error'))` instead of bare `void`. Also consider `process.on('unhandledRejection')` that logs and exits non-zero deliberately rather than crash-dumping.
+```
+
+```
+[Medium] Scans run synchronously inside request handlers; proofs spawn up to 80 blocking child processes
+File: src/server/server.ts:75-83, 166, 183-194; src/prove.ts:249-256
+Category: Async / Availability
+Evidence:
+  const run = spawnSync(process.execPath, ['--test', proofPath], { cwd: root, timeout: 20000, env });
+  ...
+  const scan = await scanProject(projectRoot);   // inside the POST /api/projects handler
+  recordScan(options.store, scan);
+Why it matters: `spawnSync` blocks the event loop for up to 20 s per proof, and `MAX_PROOFS = 80` (`src/prove.ts:74`). A single `POST /api/projects` on a repo with many tainted sinks can freeze the dashboard for minutes; `/api/health` stops answering, the Docker `HEALTHCHECK` fails, and the container is restarted mid-scan by orchestration. The unauthenticated ignore/rescan endpoints (P4-1) make this a trivial remote availability attack.
+Suggested fix: `spawn` + `await` (async child) or a small worker pool; move the scan out of the request path (accept → 202 with a scan id, poll `/api/scans/:id`); add an overall per-request timeout and a bounded queue depth.
+```
+
+```
+[Medium] `state.loading` is never reset on error, so live refresh dies permanently after one failure
+File: web/app.js:432-439, 589-591
+Category: Async / UI state
+Evidence:
+  async function loadProject(id) {
+    state.loading = true;
+    const detail = await api(`/api/projects/${encodeURIComponent(id)}`);   // throws on 500
+    ...
+    state.loading = false;
+  ...
+  setInterval(() => { if (!state.loading) refresh().catch(() => {}); }, 30000);
+Why it matters: any transient 500 (which P3-3 makes reachable with a bad body) leaves `loading === true` forever and the 30 s poll becomes a no-op. The dashboard then shows stale verdicts with no indication — the operator believes they are looking at current scan results. `.catch(() => {})` on the interval guarantees the failure is never surfaced.
+Suggested fix: `try/finally` around the body of `loadProject`, and surface the failure in the existing toast instead of swallowing it.
+```
+
+```
+[Low] No lint rule for floating promises; the one `void` in the codebase is the exact anti-pattern
+File: src/server/server.ts:291 (no ESLint config exists in the repo)
+Category: Async / Tooling
+Evidence: `void handler(req, res);`
+Why it matters: with no ESLint at all, `@typescript-eslint/no-floating-promises` and `no-misused-promises` are unenforced, so the `void`-to-silence convention will keep reappearing. It already hid P2-1.
+Suggested fix: add a minimal `eslint.config.js` with `typescript-eslint`'s type-checked preset and at least `no-floating-promises`, `no-misused-promises`, `@typescript-eslint/no-unnecessary-condition`. Wire it into the existing CI job next to `git diff --exit-code -- dist`.
+```
+
+### Phase 3 — Runtime/Type Boundary Validation
+
+**Coverage count: 0 of 11 external input boundaries use a schema validator (Zod/Valibot/ajv/io-ts — none is a dependency). 3 of 11 have partial hand-written field checks. This is the largest gap between "looks type-safe" and "is type-safe" in the codebase, and it is a deliberate design choice (`README` bills "no dependencies"), not an oversight — but the trade-off is paid for in exactly the wrong places (config, artifacts, OSV).**
+
+```
+[Medium] HTTP bodies are cast before being checked, and non-object JSON becomes a 500
+File: src/server/server.ts:58-73, 155-159, 219-222
+Category: Boundary Validation
+Evidence:
+  const body = (await readBody(req)) as { path?: string };
+  if (!body.path || typeof body.path !== 'string') { sendError(res, 400, 'path is required'); return; }
+  ...
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));   // may be null, 42, [], "x"
+Why it matters: `readBody` returns `unknown` but is immediately asserted to a specific shape. A body of `null` throws `TypeError: Cannot read properties of null` on `body.path`, which the outer catch turns into a 500 (and, per P5-2, echoes the internal message). The `days` field at `:220` accepts any positive float, so `0.0001` is a valid "expiry".
+Suggested fix: one `parseBody` per endpoint: `if (typeof body !== 'object' || body === null) → 400`, then narrow `path`/`reason`/`days` and validate `days` as an integer in `[1, 3650]`. This is ~15 lines total and removes the whole `unknown`-to-`{path}` hop.
+```
+
+```
+[Medium] `.shipcheck/last-scan.json` is trusted as `ScanResult` with zero shape checks
+File: src/cli.ts:227-243, 275-292
+Category: Boundary Validation
+Evidence:
+  const result = await readJson<ScanResult>(scanPath);
+  ...
+  const candidates = result.proofCandidates ?? [];
+  const selected = filters.length
+    ? candidates.filter((c) => filters.some((filter) => c.findingId.startsWith(filter)))
+Why it matters: the artifact is a plain file on disk that any process in the repo (or a modified CI step, or a stale `dist/` pairing) can rewrite. `findingId.startsWith` on a missing field throws; worse, `finding.severity` and `finding.status` are taken from the file verbatim (`applyPolicy` at `src/cli.ts:254` recomputes only `ignored`/`baseline`/`blocking`), so deleting findings or downgrading a severity inside the artifact yields a SHIP that `shipcheck prove` then faithfully re-renders into `SECURITY.md`.
+Suggested fix: validate before use — `schemaVersion === 1`, `Array.isArray(findings)`, `verdict.status ∈ {'SHIP','NOT YET'}`, and reject (exit 2) otherwise. Better: recompute `verdict` from `findings` + config in `proveCommand` rather than trusting the stored one (it partly does this, but only after `applyPolicy` on untrusted data).
+```
+
+```
+[Medium] Config values are coerced per-key, but unknown keys, wrong types and stale fields pass silently
+File: src/config.ts:88-117 (`loadConfig`), 152-162 (`ignoreExpired`)
+Category: Boundary Validation
+Evidence:
+  for (const key of Object.keys(defaults) as Array<keyof typeof defaults>) {
+    const value = raw.scan?.[key];
+    if (value !== undefined && typeof value === typeof defaults[key]) { (scan as Record<string, unknown>)[key] = value; }
+  }
+Why it matters: this is better than a cast (it rejects `"yes"` for a boolean), but an unrecognised key such as `policy.blockon` (typo, wrong case) is dropped with no diagnostic, and the schema's `additionalProperties: false` is never enforced. `minSeverity: "High"` (capitalised) is silently discarded because `'High' in severityRank` is false. For a policy file, silent acceptance of a typo is a policy bypass.
+Suggested fix: collect rejected keys and emit a scanner-level `error` (or at minimum a stderr warning naming file + key). Enforce `shipcheck.schema.json` with ajv at load time; the schema already exists and is written for exactly this.
+```
+
+```
+[Low] Environment variables are parsed with `Number()` / `String()` and never validated
+File: src/server/server.ts (host/port from `SHIPCHECK_HOST`/`SHIPCHECK_PORT`), src/cli.ts (persist + serveCommand), src/server/server.ts:75 (`SHIPCHECK_OFFLINE`)
+Category: Boundary Validation
+Evidence: `const port = Number(flags.port ?? process.env.SHIPCHECK_PORT ?? 4173);`
+Why it matters: `SHIPCHECK_PORT=4173abc` yields `NaN` and an opaque `ERR_SOCKET_BAD_PORT` throw at listen; `SHIPCHECK_OFFLINE=""` (set by `docker-compose.yml:19` by default) is `Boolean("")` → `false`, which happens to be correct, but `SHIPCHECK_OFFLINE="0"` is `true` — the inverse of the obvious reading. Config-by-string-boolean is a recurring source of "the audit quietly didn't run".
+Suggested fix: a `readEnv` helper with explicit boolean parsing (`'1'|'true'|'yes'`) and integer bounds, applied once at process start, failing with exit 2 and a named variable.
+```
+
+### Phase 4 — Framework & Runtime-Specific
+
+No React/Next.js. Runtime is `node:http` + `node:sqlite`. Sections that do not apply: Server Components, `useEffect` deps, JSX keys, request-handler generics from a framework, Prisma/Drizzle. Applicable findings below.
+
+```
+[Critical] The dashboard has no authentication and takes the scan path from the request body
+File: src/server/server.ts:154-167, 219-238, 242-281; exposure in docker-compose.yml:6-7, 16, Dockerfile:11-13
+Category: Access Control / Insecure Design (OWASP A01, A04)
+Evidence:
+  if (pathname === '/api/projects' && method === 'POST') {
+    const body = (await readBody(req)) as { path?: string };
+    const projectRoot = path.resolve(body.path);      // any absolute path on the host
+    const stat = await fs.stat(projectRoot).catch(() => null);
+    if (!stat?.isDirectory()) { ... }
+    const scan = await scanProject(projectRoot);
+  ...
+  config.policy.ignore.push({ rules: [finding.ruleId], paths: finding.file ? [finding.file] : undefined, reason, author: 'dashboard', expires });
+  await saveConfig(scan.project.path, config);        // line 235
+Why it matters: three primitives, none authenticated:
+  1. **Read** — register any directory; findings (paths, code snippets up to 200 chars, partial credentials) come back in the 201 response and in `GET /api/scans/:id`.
+  2. **Write** — every scan writes `SECURITY.md`, `.shipcheck/findings.md`, `.shipcheck/last-scan.json` into that directory, and the ignore endpoints write `shipcheck.config.json` there with an attacker-supplied `reason` (which is then rendered into `findings.md`).
+  3. **Policy tampering (the worst one)** — an attacker who can reach the port can append ignore rules to a real project's config, permanently suppressing findings for a rule+path pair. That defeats the product's core promise, and the audit trail says `author: "dashboard"`.
+  Default host is `127.0.0.1`, which is the only thing limiting this. `docker-compose.yml` publishes `${SHIPCHECK_PORT}:4173` with `SHIPCHECK_HOST=0.0.0.0`, so the documented self-hosted path is network-reachable with no credential at all. The `README`/CLI output claim "local only — no telemetry" (`src/cli.ts:479`), which is true for telemetry and irrelevant to access.
+Suggested fix: (a) refuse non-loopback binds unless `--allow-remote` is passed explicitly, and print the effective bind + a warning; (b) for the Docker path, require a shared secret (`SHIPCHECK_TOKEN`) checked with `crypto.timingSafeEqual` on every `/api/*` request except `/api/health`; (c) constrain `POST /api/projects` to paths under the configured `--register` roots (`realpath` containment check, the same pattern already used correctly in `serveStatic` at `:88`).
+```
+
+```
+[High] State-changing endpoints accept simple cross-site requests (verified)
+File: src/server/server.ts:58-73 (`readBody`), 154, 219, 263
+Category: CSRF / Insecure Design (OWASP A01)
+Evidence: `readBody` parses JSON regardless of `Content-Type`; no `Origin`, `Referer`, `Sec-Fetch-Site` or `Host` check exists anywhere in the file.
+Verification: `POST /api/projects` with `Content-Type: text/plain` and body `{"path":"/tmp/sc-probe-proj-…"}` returned **201** and registered + scanned the directory.
+Why it matters: `text/plain` is a CORS-simple request, so no preflight is sent and `fetch(..., {mode:'no-cors', headers:{'content-type':'text/plain'}, body:'{"path":"/home/user/src/app"}'})` from any website the operator visits will reach `http://127.0.0.1:4173`. The attacker cannot read the response, but the side effects are the point: rescan storms, `SECURITY.md` churn in random directories, and — via `/api/scans/:id/findings/:id/ignore` — ignore rules written into a project's committed config with `author: "dashboard"`. Combined with P6-6 (no CSP / no frame protection) the ignore form is also clickjackable.
+Suggested fix: require `content-type: application/json` (reject 415 otherwise) and verify `Origin`/`Sec-Fetch-Site` is same-origin (or absent for non-browser clients) on all non-GET routes. Both checks together are ~10 lines.
+```
+
+```
+[Medium] N+1 queries and a non-atomic multi-write in the store
+File: src/store/db.ts:104-127 (`listProjects`), 58-88 (`recordScan`)
+Category: Persistence
+Evidence:
+  const latest = store.db.prepare('SELECT id, ... FROM scans WHERE project_id = ? ORDER BY started_at DESC LIMIT 1').get(project.id)   // per project
+  const count  = store.db.prepare('SELECT COUNT(*) AS n FROM scans WHERE project_id = ?').get(project.id)                              // per project
+  ...
+  store.db.prepare('INSERT INTO projects ... ON CONFLICT(id) DO UPDATE ...').run(...);
+  store.db.prepare('INSERT OR REPLACE INTO scans ...').run(...);
+Why it matters: `/api/projects` is called every 30 s by every open dashboard tab (`web/app.js:589-591`) and issues `1 + 2N` queries with no indexes beyond `scans_by_project`; for a self-hosted instance with 200 registered repos that is 401 synchronous SQLite queries per poll per tab, on the event loop (see P2-2). The two writes in `recordScan` are not wrapped in a transaction, so a crash between them leaves a project row with `updated_at` set but no corresponding scan — the dashboard then shows "never scanned" for a project that was scanned.
+Suggested fix: single query with a correlated subquery or a `LEFT JOIN LATERAL`-style aggregate; wrap `recordScan` in `BEGIN IMMEDIATE … COMMIT` (node:sqlite supports `db.exec('BEGIN')`).
+```
+
+```
+[Low] No signal handling: the SQLite handle is never closed cleanly
+File: src/cli.ts:481-483 (`serveCommand` awaits a never-resolving promise)
+Category: Resource cleanup
+Evidence: `await new Promise(() => { /* keep the server process alive until SIGINT */ });`
+Why it matters: on `SIGINT`/`SIGTERM` the process dies with the DB in WAL mode and open prepared statements. SQLite is crash-safe, so this is not corruption — but `shipcheck.db-wal`/`-shm` are left behind (as they are in this repo's own `.shipcheck/`) and Docker stop semantics give you no chance to flush.
+Suggested fix: `process.once('SIGTERM', () => { server.close(); store.db.close(); process.exit(0); })` alongside the existing `close()` helper.
+```
+
+### Phase 5 — Error Handling & Resilience
+
+```
+[Medium] The 500 handler echoes internal error text to the client
+File: src/server/server.ts:285-287
+Category: Error Handling / Information disclosure
+Evidence: `sendError(res, 500, error instanceof Error ? error.message : String(error));`
+Why it matters: messages that reach here include `ENOENT: no such file or directory, open '/home/<user>/…'` (from `fs.stat`/`readFile` on a client-chosen path), `SQLITE_*` diagnostics, and `git log exited with code 128` bodies. Absolute host paths are exactly what an attacker enumerating a filesystem wants, and the same text is rendered in the browser toast (`web/app.js`).
+Suggested fix: log the detail server-side with a generated `requestId`, return `{ error: 'internal error', requestId }`.
+```
+
+```
+[Medium] Dashboard persistence failures are swallowed entirely
+File: src/cli.ts:178-196 (`persist`), also src/scan/sca.ts:534-552 (`hydrateVulns`), src/util.ts:369-378 (`git`)
+Category: Error Handling
+Evidence:
+  } catch {
+    /* dashboard persistence is optional */
+  }
+Why it matters: the comment is right that a read-only checkout must still produce a verdict — but `persist` also swallows "database is locked", "disk full" and "schema drift". The operator sees `artifacts SECURITY.md · .shipcheck/…` and a healthy dashboard URL, while the dashboard is silently missing scans. There is no log line, so there is no way to tell "not registered yet" from "writes are failing".
+Suggested fix: keep the best-effort semantics but emit one stderr line (`persist skipped: <message>`) unless `--quiet`; distinguish `SQLITE_BUSY` (retry) from everything else.
+```
+
+```
+[Low] No error taxonomy; every failure is a bare `new Error(string)`
+File: src/server/server.ts:61, 72, src/scan/sca.ts (OSV errors), src/cli.ts (all command failures)
+Category: Error Handling
+Evidence: `throw new Error('request body too large');` / `throw new Error('invalid JSON body');` / `throw new Error(\`OSV responded ${response.status} ${response.statusText}\`)`
+Why it matters: callers cannot distinguish validation (`400`), not-found (`404`), upstream/network (`scanner error → NOT YET`) and programmer error (`500`) except by matching strings, so `src/server/server.ts` maps everything to 400 or 500 by position in the code rather than by class. `runScan`'s scanner-error path (`src/scan/index.ts:151-160`) is the one place that gets it right, and it does so by catching *everything*, which is why a bug in a scanner is indistinguishable from OSV being down in the report.
+Suggested fix: `class ShipcheckError extends Error { constructor(readonly code: 'invalid-input'|'not-found'|'upstream'|'internal', message: string) }`, throw from the leaves, map once at the HTTP/CLI boundary.
+```
+
+```
+[Low] Empty catch blocks in the config/`init` path
+File: src/cli.ts (`.gitignore` read/write during `init`), src/config.ts:48-56 (Cargo.toml probe), src/scan/secrets.ts:633-645 (`isShallowClone`)
+Category: Error Handling
+Evidence: `} catch { /* .gitignore is optional */ }`
+Why it matters: `init` will report success having failed to append `.shipcheck/*` to `.gitignore` on a read-only or permission-denied `.gitignore`, and the next `git add .` commits scan artifacts. Low impact, but the message it prints (`wrote shipcheck.config.json`) is then only partly true.
+Suggested fix: capture and print the reason, still non-fatal.
+```
+
+### Phase 6 — Security Audit
+
+#### 6.1 Secure Coding (OWASP Top 10 / API Top 10)
+
+| Category | Verdict |
+|---|---|
+| A01 Broken access control | **Findings** — P4-1 (no auth, arbitrary path), P4-2 (CSRF), P6-6 (clickjacking) |
+| A02 Cryptographic failures | **Finding** — P6-9 (artifacts at rest). No weak crypto in app code: `sha256` for fingerprints, `sha1` only for non-security ids |
+| A03 Injection | **Clean for own code** — all SQL is prepared (`src/store/db.ts`), all subprocesses use `execFileSync`/`spawn` with argument arrays and no `shell: true` (verified across `src/`). The one injection-class defect is P6-3 (code injection via proofs) |
+| A04 Insecure design | **Findings** — P4-1, P6-4 (proven semantics), P6-7 (`minSeverity` false SHIP), no rate limiting on `/api/projects` or ignore endpoints |
+| A05 Security misconfiguration | **Finding** — P6-6 (no CSP/X-Frame-Options/nosniff); P5-1 (verbose 500) |
+| A06 Vulnerable components | **Finding** — P8-4 (own deps are installed with `--no-audit` and never scanned in CI) |
+| A07 Auth failures | **Not applicable / vacuous** — there is no authentication at all, which is the P4-1 finding |
+| A08 Data/software integrity | **Finding (low)** — `dist/` is committed; CI verifies freshness (`shipcheck.yml:36-37`) which is a reasonable control. `SHA-256` integrity present in `package-lock.json` for all 4 entries |
+| A09 Logging & monitoring | **Finding (low)** — no structured logging; auth/validation failures do not exist to be logged; P5-2 swallows dashboard write failures |
+| A10 SSRF | **Finding** — P6-5 |
+
+```
+[High] The verdict claims "proven" for findings that were never executed
+File: src/scan/secrets.ts:301-306; contradicting src/types.ts:11-12
+Category: Insecure design / Correctness (also Phase 1 boundary logic)
+Evidence:
+  const isTracked = tracked ? tracked.has(file.path) : null;
+  const status = rule.heuristic ? 'suspected' : isTracked === true ? 'proven' : 'confirmed';
+...
+  /** How much evidence backs a finding. `proven` means we executed something. */
+Why it matters: a regex format match in a git-tracked file is labelled `proven`. `computeVerdict` treats `proven` as the strongest class and `renderSecurity` prints "Findings marked proven have been executed". Consequence: a format-valid but fake credential (a doc sample, a `sk_live_` string in a fixture that isn't caught by the `PLACEHOLDER` denylist, a Stripe test key pasted into a README) is described to a reviewer as *executed proof*, blocks the gate at `critical`, and cannot be argued with. This is the single most damaging correctness claim in the product because it is the one that distinguishes shipcheck from `grep`.
+Suggested fix: introduce `status: 'matched'` (or keep `confirmed`) for format + tracking evidence, and reserve `proven` for `runProofs`. The git-tracking fact belongs in `evidence[]` (it is already there, `:307-330`) — it is evidence of *exposure*, not of *validity*. The README's "format-validated and `proven` when the file is tracked by git" should change with it.
+```
+
+```
+[Medium] SSRF: the OSV endpoint comes from the scanned repository's own config
+File: src/scan/sca.ts:555-600 (`queryOsv`), config surface src/config.ts:190-200, schema `shipcheck.schema.json:39-44`
+Category: SSRF (OWASP A10)
+Evidence:
+  const base = ctx.config.scan.osvApiUrl.replace(/\/+$/, '');
+  const response = await fetch(`${base}/v1/querybatch`, { method: 'POST', ... signal: AbortSignal.timeout(30000) });
+Why it matters: the feature (air-gapped mirrors) is legitimate, but the value is read from `shipcheck.config.json` **inside the repo being scanned**, and the scanner runs on the operator's machine / in CI. A PR that adds `"scan": { "osvApiUrl": "http://169.254.169.254/latest" }` makes the reviewer's machine (or a CI runner with metadata-service access) issue an authenticated-context POST to an internal endpoint and parse the response as an advisory. The scan then reports `sca: error` → NOT YET, which is fail-closed, but the request has already left. Response data is only used for advisory severity, so this is blind-ish exfiltration of the package list to an attacker host, plus internal-IP probing.
+Suggested fix: only honour `osvApiUrl` from an explicit CLI flag or a user-level config (`$XDG_CONFIG_HOME/shipcheck`), not from repo config; if repo config must be honoured, require `https` and reject private/link-local ranges after DNS resolution (allowlist by host).
+```
+
+```
+[Medium] No security headers on the dashboard, and the risk-acceptance form is frameable
+File: src/server/server.ts:44-52 (`sendJson`), 85-105 (static), no `Content-Security-Policy` anywhere
+Category: Security misconfiguration (A05) / Clickjacking
+Evidence: response headers are limited to `content-type`, `cache-control`, `content-length`.
+Why it matters: the dashboard renders a one-click "accept this risk" form (`web/app.js` ignore form → `POST /api/scans/:id/findings/:id/ignore`). With no `X-Frame-Options`/`frame-ancestors`, an attacker page can frame `http://127.0.0.1:4173`, and the click lands because P4-2 means no token or origin check blocks it. Even without framing, the absence of CSP means any future `innerHTML` regression in `web/app.js` is immediately exploitable rather than mitigated.
+Suggested fix: `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; object-src 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` on every response; add a nonce if inline scripts are introduced.
+```
+
+```
+[Medium] `minSeverity` deletes findings from the blocking calculation
+File: src/verdict.ts:63, 76
+Category: Insecure design / Verdict integrity
+Evidence:
+  const visible = findings.filter((f) => severityRank[f.severity] <= severityRank[config.policy.minSeverity]);
+  ...
+  const blocking = visible.filter((f) => f.blocking);
+Why it matters: `minSeverity` is documented as a *reporting* filter ("Hide findings below this severity from reports", `shipcheck.schema.json:60`) but is applied before blocking is computed. Set `minSeverity: "high"` to reduce noise (a very plausible operator move) while leaving the default `blockOn: ["critical","high"]`… that case is fine. The break is the other pairing: `blockOn: ["critical","high","medium"]` with `minSeverity: "high"` reports **SHIP** while medium severities that the operator explicitly asked to block exist. There is no warning that the two settings conflict.
+Suggested fix: compute `blocking` from all findings and apply `minSeverity` only to `counts`/`reasons` output; or hard-fail config loading when `minSeverity` is stricter than the weakest entry in `blockOn`.
+```
+
+```
+[Low] CI installs with `--no-audit` and never runs an advisory scan on shipcheck's own dependencies
+File: .github/workflows/shipcheck.yml:31, .github/workflows/release.yml:40, Dockerfile:8
+Category: Vulnerable components (A06)
+Evidence: `run: npm ci --no-audit --no-fund`
+Why it matters: a security tool that audits other people's dependency trees does not audit its own, and the one runtime dependency (`typescript`) is pinned by caret. If `typescript` publishes a malicious or vulnerable release in a 5.x minor, `npm ci --no-audit` installs it in the Action path too (`action.yml:60-70`), with whatever `GITHUB_TOKEN` the workflow holds. There is no `npm audit --omit=dev --audit-level=high` or `osv-scanner` step anywhere.
+Suggested fix: add `npm audit --omit=dev --audit-level=moderate` as a CI step (and keep `--no-audit` only on the hot path), plus a `dependabot.yml`/`renovate` config for `typescript` and `@types/node`. Also consider `npm ci --ignore-scripts` in the Action path.
+```
+
+**6.2 Data encryption (at rest / in transit / payload)**
+
+```
+[Medium] Scan artifacts persist credentials and code fragments unencrypted, with default file permissions
+File: src/report/markdown.ts:290-296 (`writeArtifacts`), src/store/db.ts:58-88, src/scan/secrets.ts:332 (`snippet`)
+Category: Cryptographic failure (A02) / Data at rest
+Evidence:
+  await writeFile(path.join(dir, 'last-scan.json'), `${JSON.stringify(result, null, 2)}\n`);
+  await writeFile(path.join(root, 'SECURITY.md'), renderSecurity(result));
+  ...
+  `INSERT OR REPLACE INTO scans (..., report) VALUES (..., JSON.stringify(result))`
+Why it matters: `redactSecret` keeps the first 4 and last 2 characters (`src/util.ts:238-243`), so a 40-char AWS secret key stored in `last-scan.json`/SQLite leaks 12 bits of it plus its length and provider; `sast` findings store up to 200 characters of raw source (`src/scan/secrets.ts:332`, `src/scan/sast.ts` snippet); `.env`-adjacent findings include the matched assignment. These files are written with the process umask (typically 0644) into a directory that is often a bind mount (`docker-compose.yml:13`). There is no application-level encryption and no KMS/secrets-manager integration; nothing in this codebase claims otherwise, so this is a design gap rather than a broken promise — but for a tool whose output is "here is where your secrets are", it concentrates the target.
+Suggested fix: shorten the retained prefix/suffix to 2/0 characters for `critical` provider rules; write artifacts with `mode: 0o600`; add a documented note that `.shipcheck/` must be treated as sensitive; if the dashboard is to run multi-tenant, encrypt the `report` column with a key from `SHIPCHECK_KEY` (AES-256-GCM), not from the repo.
+```
+
+Verdicts for the rest of 6.2: **no hardcoded keys** (checked: `src/` contains no literal credentials; the fixture key in `tests/scan.test.ts:296` is assembled at runtime for exactly this reason, and `tests/fixtures/vulnerable-app/.env` is gitignored — verified with `git check-ignore` and `git ls-files`). **No TLS verification disabled** (`rejectUnauthorized`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `strictSSL` appear only as detection patterns in `src/scan/sast.ts:375`, never as usage). **No client-side crypto theater.** **PGP: not applicable** (no PGP/asymmetric code). **Outbound calls are HTTPS by default** (`https://api.osv.dev`), with the exception noted in P6-5.
+
+**6.3 Security protocols**
+
+- **TLS termination:** not configured here — the dashboard serves plain HTTP, which is correct for a loopback tool but is also the transport in the published Docker image. Not a finding by itself; it becomes one only in combination with P4-1.
+- **mTLS / service-to-service auth:** not applicable — no internal service calls. **Checked, none claimed and none implemented**; there is no "looks secure, isn't" mismatch to report.
+- **Webhook/callback verification:** not applicable (no inbound webhooks). `scripts/pr-comment.mjs` is outbound only, and correctly treats comment failures as warnings rather than build failures.
+- **`safe.directory=*`:** `src/util.ts:369-378` and the `git log` argument array in `src/scan/secrets.ts` (file-level) disable git's ownership check for every scanned repo. The rationale is documented (mounted checkouts owned by another uid) and the history scan passes `--no-textconv --no-ext-diff --no-commit-header`, so the dangerous drivers are not executed. **Low:** the flag is global rather than scoped, so any future code path that runs a repo-configured command inherits the weakened check. Prefer passing `-c safe.directory=<resolved root>` per invocation.
+
+**Cannot be completed from this codebase (stated explicitly):** WAF/reverse-proxy policy, KMS key policy, network topology/segmentation, and host hardening. If a deployment puts an authenticating reverse proxy in front of port 4173, P4-1/P4-2 drop to Medium/High respectively and the ignore-policy tampering path becomes the primary risk. I would revise those two severities if such a proxy is the documented deployment.
+
+### Phase 7 — Testing & Verifiability
+
+Current state: 13 tests, all pass, and they are better than typical — they assert behavior against a real filesystem, a real git repo, a real HTTP server and a mock OSV, not snapshots. The one test that could rot into a tautology (`securityReportDrift`) is deliberately asserted in both directions.
+
+```
+[Medium] Type-boundary code is the least tested code in the repo
+File: tests/scan.test.ts (whole file); untested: src/scan/sca.ts:181-220 (`parsePnpmLock`, `parseYarnLock`), src/util.ts:24-58 (`globToRegExp`), src/config.ts:58-86 (`coercePolicy`), src/config.ts:152-162 (`ignoreExpired`)
+Category: Testing
+Evidence: `parsePnpmLock` and `parseYarnLock` have zero call sites in tests (grep); the file parses package-lock (fixture), requirements.txt, poetry.lock, pom.xml, go.mod and Gemfile.lock — 6 of 8 manifest parsers.
+Why it matters: pnpm and yarn are two of the three most common Node package managers; a parsing bug there yields `status: 'skipped'` with a reassuring "No pinned package versions found" detail, which is a *non-blocking* scanner status (`src/verdict.ts:118` only escalates `error`). So a broken pnpm parse produces SHIP with no dependency audit. `ignoreExpired`'s end-of-day rounding (`UTCHours(23,59,59,999)`) is also untested against its own reimplementation at `src/verdict.ts:166` — which is how P1-…(expiredIgnores) drifted.
+Suggested fix: one table-driven test per parser with a 10-line fixture string (cheap, no I/O); a boundary test for `ignoreExpired` at 23:59:59.999Z and 00:00:00.000Z; a property-ish test for `globToRegExp` against `.gitignore`-style patterns.
+```
+
+```
+[Low] Mocks are typed as `unknown`, so contract drift cannot be detected
+File: tests/scan.test.ts:397-430 (`startOsvMock`), 383-395 (`pypiAdvisory`)
+Category: Testing / Mock discipline
+Evidence:
+  async function startOsvMock(respond: (query: OsvQuery) => unknown, details: Record<string, unknown> = {})
+  ...
+  function pypiAdvisory(id, name, fixed) { ... package: { name, ecosystem: 'PyPI' } ... }
+Why it matters: `pypiAdvisory` is reused for the Maven, Go and RubyGems advisories in the polyglot test, so the mock advertises ecosystem `PyPI` for `org.apache.logging.log4j:log4j-core`; the production matcher happens to ignore ecosystem in `fixedVersion`, so the test passes today and would keep passing if the matcher started requiring a correct ecosystem. `respond` returning `unknown` means a malformed OSV body shape is only caught if a production path happens to throw.
+Suggested fix: type the mock against `OsvVuln` (export the interface or a narrow `Pick`), and derive the advisory's `ecosystem` from the package under test.
+```
+
+```
+[Low] No type-level tests for the exported surface
+File: n/a (no `tsd`/`expect-type`/`@ts-expect-error` assertions)
+Category: Testing
+Evidence: no occurrence of `@ts-expect-error` or `@ts-ignore` anywhere in `src/` or `tests/`.
+Why it matters: there is no enforced check that the public types behave; combined with P1-3 (no `declaration` output) the "library" surface is completely unverified. Moot until P1-3 is fixed, then worth adding.
+Suggested fix: after fixing P1-3, a single `tests/types.test-d.ts` with `expectType` assertions on the public exports.
+```
+
+### Phase 8 — Dependency & Build Hygiene
+
+```
+[Low] Committed lockfile metadata contradicts package.json
+File: package-lock.json:3, 9, 21 vs package.json:3, 27
+Category: Build hygiene
+Evidence:
+  package-lock.json:  "version": "0.1.0"  ...  "engines": { "node": ">=22.5.0" }
+  package.json:       "version": "0.1.2"  ...  "engines": { "node": ">=24.0.0" }
+Why it matters: `node:sqlite` is the reason for the `>=24` floor and the lockfile still advertises 22.5, where `node:sqlite` requires `--experimental-sqlite`. A consumer reading the lockfile metadata gets a runtime crash (`ERR_UNKNOWN_BUILTIN_MODULE`) instead of an engine warning. `npm ci` accepts this because the dependency ranges still agree, so the drift is silent and will keep growing with each manual version bump (`scripts/release.mjs` writes `package.json` only, never the lockfile).
+Suggested fix: have `release.mjs` run `npm install --package-lock-only` after bumping, and add a CI check that lockfile `version` matches `package.json`.
+```
+
+```
+[Low] The CLI reports the wrong version
+File: src/cli.ts:31 vs package.json:3
+Category: Release hygiene
+Evidence: `const VERSION = '0.1.0';` while `package.json` says `0.1.2` and the CHANGELOG has a `0.1.2` section.
+Why it matters: `shipcheck --version` is how a user confirms which build produced a verdict; the Action pins whatever `dist/` was committed. A version string that is maintained by hand in two places has already drifted by two releases.
+Suggested fix: read the version from `package.json` at build time (a generated `version.ts` in `prebuild`), or `createRequire(import.meta.url)('../package.json')` — the package already ships `package.json` in its Docker image.
+```
+
+```
+[Low] Dead configuration option, dead statistic, dead code
+File: src/config.ts:104-106 + src/types.ts:261 (secretFiles); src/scan/index.ts:202 (linesScanned); src/scan/index.ts:65-69 (unused `log`); src/verdict.ts:31-56 (return value discarded at src/scan/index.ts:179, 196 and src/cli.ts:254); src/scan/sast.ts:906 / src/scan/iac.ts:298 (`SAST_RULES`/`CONFIG_RULES` exports); src/report/markdown.ts:298-316 (`findingsBySeverity`, `describeLocation`, `orderBySeverity`)
+Category: Maintainability
+Evidence:
+  if (Array.isArray(raw.scan?.secretFiles)) { scan.secretFiles = raw.scan.secretFiles.filter(...); }   // never read anywhere
+  linesScanned: 0,                                                                                   // always zero
+  applyPolicy(findings, config, ...);                                                                 // sorted copy thrown away
+Why it matters: `secretFiles` is in the JSON schema, in `types.ts`, in `starterConfig`, and in `scanConfigDefaults` — and no scanner uses it. A user who adds a path there to force-scan a file gets no effect and no error. `linesScanned` renders in no report. The `applyPolicy` return value is a sorted array that three call sites discard, so `result.findings` in `last-scan.json` is in scanner order while the docs imply severity order (the renderers re-sort, so it is latent rather than visible). `noUnusedLocals: false` is why the dead `log` closure survived.
+Suggested fix: delete `secretFiles` and `linesScanned` (or implement them), drop the discarded return type from `applyPolicy` (make it `void`, or actually sort in place), remove unused exports, turn `noUnusedLocals` on, and let `ts-prune` run in CI.
+```
+
+```
+[Low] `dist/` is committed (intentional) but its provenance rests on one CI step
+File: .github/workflows/shipcheck.yml:36-37, action.yml:60-70
+Category: Supply-chain integrity
+Evidence: `run: git diff --exit-code -- dist`
+Why it matters: not a defect — the check is the right control, and it worked (I ran `npm test`, which rebuilds `dist/`, and `git status` was clean afterwards, so the committed output does match the source). Worth noting because the Action path executes `dist/` without rebuilding (`action.yml`), so this diff check is the only thing preventing the published artifact from diverging from reviewable source. It runs only on `pull_request`, not on `push` to `main` or on tag.
+Suggested fix: also run the diff check in `release.yml` before tagging (it currently only runs `npm test`, which would rebuild and then commit `dist`, masking the drift).
+```
+
+---
+
+## 4. Severity Legend
+
+| Severity | Definition used here |
+|---|---|
+| **Critical** | Causes compromise, data loss/corruption, or silently defeats the product's core security guarantee under a realistic deployment. |
+| **High** | Causes bugs or security failures under realistic conditions (remote crash, false verdict, CI code execution). |
+| **Medium** | Correctness risk in edge cases, or meaningful maintainability/deployment debt with a plausible failure path. |
+| **Low** | Style, dead code, minor debt, no near-term production risk. |
+
+## 5. Findings Summary Table
+
+| Phase | Critical | High | Medium | Low | Total |
+|---|---:|---:|---:|---:|---:|
+| 1 — Type System Integrity | 0 | 0 | 3 | 2 | 5 |
+| 2 — Async & Control Flow | 0 | 1 | 2 | 1 | 4 |
+| 3 — Boundary Validation | 0 | 0 | 3 | 1 | 4 |
+| 4 — Framework & Runtime | 1 | 1 | 1 | 1 | 4 |
+| 5 — Error Handling | 0 | 0 | 2 | 2 | 4 |
+| 6 — Security (6.1/6.2/6.3) | 0 | 1 | 4 | 1 | 6 |
+| 7 — Testing | 0 | 0 | 1 | 2 | 3 |
+| 8 — Dependency & Build | 0 | 0 | 0 | 4 | 4 |
+| **Total** | **1** | **3** | **16** | **14** | **34** |
+
+Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
+
+Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution).
+
+## 6. Top 5 Priority Fixes
+
+| # | Fix | Effort | Why ranked here |
+|---|---|---|---|
+| 1 | **Authenticate and constrain the dashboard API** — loopback-only by default, shared-token check on `/api/*`, `realpath` containment on `POST /api/projects`, JSON content-type + Origin check on mutations (P4-1, P4-2, P6-6) | **M** | Blast radius is the whole host filesystem plus the ability to rewrite a project's policy file. Likelihood is “always” in the documented Docker deployment. This is the only finding where an attacker can make the security gate lie *permanently and quietly*. |
+| 2 | **Make the server crash-proof and the verdict fail-closed** — move `new URL` inside `try`, `clientError` handler, `catch` on the handler promise (P2-1); compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P2-2/P3) | **S** | Both are small diffs with enormous downside. A remote one-request DoS on the dashboard is trivially reproducible; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
+| 3 | **Stop executing repo-derived code with the CI environment** — scrub `env` for the proof child, run proofs in a child with a bounded env, or gate proofs off by default for untrusted sources; remove the “safe to run, imports nothing” claim in `src/prove.ts:13` (P6-3) | **M** | Requires a malicious repository, which is precisely the input a PR security gate accepts. `vm` is documented as not a security boundary and `env: {...process.env}` hands the child every secret the runner holds. Blast radius is CI credentials; likelihood is low but the class of attacker is exactly the one being scanned for. |
+| 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** (P6-4, P3-2, P3-3) | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
+| 5 | **Fix the publishable surface and the parsers with zero coverage** — `main`/`types`/`declaration`, `VERSION`, lockfile metadata (P1-3, P8-2, P8-1); add pnpm/yarn/`globToRegExp`/`ignoreExpired` tests (P7-1) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
+
+## 7. What's Done Well
+
+- **Strict typing with no escape hatches in application code.** `strict: true` (`tsconfig.json:9`), zero `as any`, zero `@ts-ignore`/`@ts-expect-error`/`@ts-nocheck` in `src/`. The only `any` is inside the *generated* proof harness template (`src/prove.ts:167-176`), where it is appropriate for a `Proxy` stand-in. For a 5k-line codebase this is genuinely unusual.
+- **The SAST engine is real AST work, not regex grepping.** `src/scan/sast.ts` uses the TypeScript compiler API, scopes taint per function region (`collectTaint`, `:717-757`), explicitly excludes local inputs to keep precision (`:29-33`), and distinguishes `confirmed` from `suspected`. The `isRegex`/`isDatabase` guard on `.exec()` (`:586-590`) shows the author actually thought about false positives.
+- **Every SQL statement is parameterized.** All DB access goes through `prepare(...).run/get/all` with bound parameters (`src/store/db.ts`); there is no string concatenation into SQL anywhere in the repo. `SQL_CALLEE` detection in the scanner would find nothing in this codebase — correctly.
+- **No command-injection surface.** All subprocess use is `execFileSync`/`spawn` with argument arrays and no `shell: true` (checked across `src/`), including the git history walk and the `node --test` proof runner.
+- **XSS discipline in the dashboard.** `web/app.js` routes every interpolated value through `escapeHtml` before `innerHTML` — including error text, file paths, snippets, evidence detail and proof transcripts. I could not find an unescaped interpolation. Matches the `sast/xss-innerhtml` rule the tool ships.
+- **Fail-closed on scanner failure is implemented, not aspirational.** `src/verdict.ts:118-135` converts a failed scanner into a blocking reason; a shallow clone is reported as `error` rather than a pass (`src/scan/secrets.ts:633-645`); the SCA unreachable-OSV path is asserted by a test (`tests/scan.test.ts:217-233`). This is the single best design decision in the codebase — the same principle needs to extend to truncation (P2-2 residual) and config parsing (P3-2).
+- **Secret redaction is enforced end-to-end and tested.** `redactSecret` is applied to snippets, evidence, history findings and report rendering, and `tests/scan.test.ts:64-65` asserts the literal never appears. Credentials are never validated against the provider — a deliberate and correct ethical/security choice documented in `CHANGELOG.md`.
+- **Static-file serving containment is correct.** `src/server/server.ts:88` resolves and then checks `startsWith(root + sep)`, and the traversal attempt is covered by a test (`tests/scan.test.ts:270-271`). Compare with the missing containment on `/api/projects` — the correct pattern already exists in the file.
+- **Proof sandbox hygiene, given the premise.** Harnesses are generated (not hand-written), live under `.shipcheck/proofs/`, use `vm` with a 250 ms timeout, spawn with a 20 s timeout, and `NODE_TEST_CONTEXT`/`NODE_OPTIONS` are stripped (`src/prove.ts:247-251`). The *premise* is wrong (P6-3), but the surrounding care is evident.
+- **Container hardening is above average.** Non-root via `su-exec` with a chown-on-start entrypoint, `read_only: true`, `cap_drop: ALL`, `no-new-privileges`, a real `HEALTHCHECK` (`Dockerfile:39-42`, `docker-compose.yml:32-37`).
+- **Supply chain is minimal and the build is verifiable.** One runtime dependency, a lockfile with SHA-256 integrity for every entry, committed `dist/` with a CI check that it matches source, and a local verification (`npm test` → `git status` clean) confirming that check currently holds.
+
+---
+
+### Verification log
+
+| Check | Command | Result |
+|---|---|---|
+| Typecheck | `npx tsc -p tsconfig.json --noEmit` | exit 0 |
+| Test suite | `npm test` | 13 tests, 13 pass, 0 fail (~3.3 s) |
+| Build reproducibility | `git status --porcelain` after `npm test` | clean — committed `dist/` matches source |
+| Missing entry points | `ls src/index.ts dist/src/index.js dist/src/index.d.ts` | all three absent |
+| Lint config | `ls .eslintrc* eslint.config.* .prettierrc*` | none |
+| Fixture `.env` tracking | `git ls-files`, `git check-ignore -v` | untracked, matched by `.gitignore:8` |
+| Malformed `Host` crash | raw socket `GET / HTTP/1.1` + `Host: a b` | no response; process exit 1, `TypeError: Invalid URL` |
+| CSRF-simple POST | `POST /api/projects`, `content-type: text/plain` | 201, directory registered and scanned |
+| `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |
+
+Not checked / out of scope: WAF and reverse-proxy behaviour, KMS policy, host and network hardening, OSV service availability, and the accuracy of the 14 secret regexes against live provider formats (deliberately not tested against providers).
