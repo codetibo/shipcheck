@@ -55,6 +55,21 @@ function sendError(res: http.ServerResponse, status: number, message: string): v
   sendJson(res, status, { error: message });
 }
 
+/**
+ * Build the request URL, or `null` when the request line or `Host` header is
+ * not parseable. `Host` is attacker-controlled and Node's HTTP parser accepts
+ * values the WHATWG URL parser rejects (`Host: a b`), so this is the first
+ * thing on a request that can throw. Returning `null` keeps that failure inside
+ * the handler's error path instead of letting it escape as a rejection.
+ */
+function parseRequestUrl(req: http.IncomingMessage): URL | null {
+  try {
+    return new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+  } catch {
+    return null;
+  }
+}
+
 async function readBody(req: http.IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -120,11 +135,15 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   }
 
   const handler = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-    const pathname = url.pathname;
-    const method = req.method ?? 'GET';
-
     try {
+      const url = parseRequestUrl(req);
+      if (url === null) {
+        sendError(res, 400, 'invalid request URL');
+        return;
+      }
+      const pathname = url.pathname;
+      const method = req.method ?? 'GET';
+
       if (!pathname.startsWith('/api/')) {
         if (method !== 'GET' && method !== 'HEAD') {
           sendError(res, 405, 'method not allowed');
@@ -288,7 +307,28 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   };
 
   const server = http.createServer((req, res) => {
-    void handler(req, res);
+    // The handler answers its own failures. This catch is for a throw from
+    // outside its try block: without it the rejection is unhandled and Node
+    // terminates the process, taking the dashboard down with one request.
+    handler(req, res).catch((error: unknown) => {
+      console.error(
+        `shipcheck: request failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      if (!res.headersSent) sendError(res, 500, 'internal error');
+      else res.destroy();
+    });
+  });
+
+  // Node's HTTP parser rejects malformed requests before the handler runs. A
+  // listener owns the response; answering 400 keeps a broken client from
+  // holding the connection open or taking the server down.
+  server.on('clientError', (error, socket) => {
+    const code = 'code' in error ? error.code : undefined;
+    if (code === 'ECONNRESET' || !socket.writable) {
+      socket.destroy();
+      return;
+    }
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
   });
 
   await new Promise<void>((resolve, reject) => {

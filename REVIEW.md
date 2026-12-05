@@ -7,7 +7,7 @@ Environment used: Node v24.21.0. Checks actually run: `tsc -p tsconfig.json --no
 
 ## 1. Executive Summary
 
-TypeScript discipline in the *application* code is genuinely good — `strict` is on, there is not a single `as any` or `@ts-ignore` in `src/`, and boundary values are narrowed with hand-written `typeof` checks rather than smuggled through. The problem is not type laxity, it is that the type system is being used as the security model. The tool's two most privileged surfaces — the dashboard HTTP API and the dynamic proof runner — take input that is fully attacker-controlled in the workflows the product advertises (a container published on `0.0.0.0`, and CI scanning a fork PR) and assume a trusted operator instead. I confirmed two of those defects at runtime: one HTTP request with a malformed `Host` header terminates the process, and a state-changing endpoint accepts a `text/plain` cross-site request.
+TypeScript discipline in the *application* code is genuinely good — `strict` is on, there is not a single `as any` or `@ts-ignore` in `src/`, and boundary values are narrowed with hand-written `typeof` checks rather than smuggled through. The problem is not type laxity, it is that the type system is being used as the security model. The tool's two most privileged surfaces — the dashboard HTTP API and the dynamic proof runner — take input that is fully attacker-controlled in the workflows the product advertises (a container published on `0.0.0.0`, and CI scanning a fork PR) and assume a trusted operator instead. I confirmed two of those defects at runtime: one HTTP request with a malformed `Host` header terminated the process (P2-1 — **fixed after this review and re-verified**, see the finding and the verification log), and a state-changing endpoint still accepts a `text/plain` cross-site request (P4-2 — open).
 
 Separately, the verdict logic has holes that produce exactly the failure this product exists to prevent: `minSeverity` removes findings from the blocking calculation, scan truncation and file-skip counts never reach the verdict, and a malformed config file silently reverts to default policy. A repository can therefore be reported SHIP while configured, or while large parts of it were never read.
 
@@ -129,9 +129,10 @@ Suggested fix: brand the three id types at their construction sites (`projectId(
 ### Phase 2 — Async, Concurrency & Control Flow
 
 ```
-[High] One malformed request kills the dashboard process (verified)
-File: src/server/server.ts:121-126 (and 290-292)
+[High] One malformed request killed the dashboard process (verified; fixed after this review)
+File: src/server/server.ts — as reviewed: 121-126 (URL built outside the `try`) and 290-292 (handler promise voided); after the fix: 65-73 (`parseRequestUrl`), 137-143 (handler guard), 309-336 (createServer + clientError)
 Category: Async / Resilience
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   const handler = async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);   // line 123, outside try
@@ -145,6 +146,8 @@ Verification: started `startServer`, sent `GET / HTTP/1.1` + `Host: a b` over a 
       at handler (.../dist/src/server/server.js:98:21) { code: 'ERR_INVALID_URL', base: 'http://a b' }
 Why it matters: `void handler(...)` discards the rejection, and Node's default `--unhandled-rejections=throw` turns it into process death. Any unauthenticated client that can reach the port (see P4-1: docker-compose publishes it on `0.0.0.0:4173`) takes the security dashboard down with a single header. Everything the tool is supposed to report on becomes unavailable exactly when it is needed.
 Suggested fix: move URL construction inside the `try` and respond 400 on `ERR_INVALID_URL`; attach `server.on('clientError', …)`; and make the top-level wrapper `void handler(...).catch((e) => sendError(res, 500, 'internal error'))` instead of bare `void`. Also consider `process.on('unhandledRejection')` that logs and exits non-zero deliberately rather than crash-dumping.
+
+Fix applied: `new URL` moved into a `parseRequestUrl()` helper that returns `null` for an unparseable request line or `Host` and is called first inside the handler's `try`, which now answers `400 invalid request URL`. The bare `void handler(req, res)` became `handler(req, res).catch(...)`, which logs to stderr and answers `500` — or destroys the response when headers were already sent — so no rejection reaches the process. A `server.on('clientError', ...)` listener answers parser-level rejections with `400` and destroys the socket on `ECONNRESET`/non-writable. The listener types its error as `Error`, so the `ECONNRESET` check narrows with `'code' in error` rather than casting. Re-verified: `GET /` with `Host: a b` and a malformed header line both return `400`, `/api/health` and `/api/projects` still return `200`, and the process stays up; `dist/` was rebuilt because this repository commits it.
 ```
 
 ```
@@ -539,14 +542,16 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution).
+**Post-review state:** the table records findings as found. P2-1 (High, the request-triggered process crash) is fixed in the same commit that adds this note, so the current open posture is **1 Critical, 2 High, 16 Medium, 14 Low — 33 of 34 open**.
+
+Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). One of those three — availability — is now closed.
 
 ## 6. Top 5 Priority Fixes
 
 | # | Fix | Effort | Why ranked here |
 |---|---|---|---|
 | 1 | **Authenticate and constrain the dashboard API** — loopback-only by default, shared-token check on `/api/*`, `realpath` containment on `POST /api/projects`, JSON content-type + Origin check on mutations (P4-1, P4-2, P6-6) | **M** | Blast radius is the whole host filesystem plus the ability to rewrite a project's policy file. Likelihood is “always” in the documented Docker deployment. This is the only finding where an attacker can make the security gate lie *permanently and quietly*. |
-| 2 | **Make the server crash-proof and the verdict fail-closed** — move `new URL` inside `try`, `clientError` handler, `catch` on the handler promise (P2-1); compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P2-2/P3) | **S** | Both are small diffs with enormous downside. A remote one-request DoS on the dashboard is trivially reproducible; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
+| 2 | **Make the server crash-proof and the verdict fail-closed** — P2-1 **done**: URL parsing moved inside the `try`, `clientError` handler added, handler promise caught. Remaining: compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P2-2/P3) | **S** | Both are small diffs with enormous downside. The one-request DoS was trivially reproducible and is now closed; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
 | 3 | **Stop executing repo-derived code with the CI environment** — scrub `env` for the proof child, run proofs in a child with a bounded env, or gate proofs off by default for untrusted sources; remove the “safe to run, imports nothing” claim in `src/prove.ts:13` (P6-3) | **M** | Requires a malicious repository, which is precisely the input a PR security gate accepts. `vm` is documented as not a security boundary and `env: {...process.env}` hands the child every secret the runner holds. Blast radius is CI credentials; likelihood is low but the class of attacker is exactly the one being scanned for. |
 | 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** (P6-4, P3-2, P3-3) | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
 | 5 | **Fix the publishable surface and the parsers with zero coverage** — `main`/`types`/`declaration`, `VERSION`, lockfile metadata (P1-3, P8-2, P8-1); add pnpm/yarn/`globToRegExp`/`ignoreExpired` tests (P7-1) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
@@ -577,7 +582,9 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Missing entry points | `ls src/index.ts dist/src/index.js dist/src/index.d.ts` | all three absent |
 | Lint config | `ls .eslintrc* eslint.config.* .prettierrc*` | none |
 | Fixture `.env` tracking | `git ls-files`, `git check-ignore -v` | untracked, matched by `.gitignore:8` |
-| Malformed `Host` crash | raw socket `GET / HTTP/1.1` + `Host: a b` | no response; process exit 1, `TypeError: Invalid URL` |
+| Malformed `Host` crash (as found) | raw socket `GET / HTTP/1.1` + `Host: a b` | no response; process exit 1, `TypeError: Invalid URL` |
+| Malformed `Host` (after fix) | same probe, plus a malformed header line | `400 Bad Request` for both; `/api/health` and `/api/projects` return `200`; process alive, exit 0 |
+| Crash-fix build | `tsc -p tsconfig.json --noEmit`, `npm run build`, `npm test` | typecheck exit 0; build exit 0; 13/13 tests pass |
 | CSRF-simple POST | `POST /api/projects`, `content-type: text/plain` | 201, directory registered and scanned |
 | `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |
 
