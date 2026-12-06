@@ -252,7 +252,7 @@ export async function scanSecrets(ctx) {
                     {
                         kind: 'format',
                         summary: `${rule.provider} format matched: ${value.length} chars, ${entropy.toFixed(2)} bits/char entropy`,
-                        detail: `Matched ${rule.title.toLowerCase()} pattern "${truncate(match.matchText.replace(value, redactSecret(value)), 180)}".`,
+                        detail: `Matched ${rule.title.toLowerCase()} pattern "${truncate(match.matchText.replace(value, redactSecret(value, rule.severity)), 180)}".`,
                     },
                 ];
                 if (isTracked === true) {
@@ -274,7 +274,7 @@ export async function scanSecrets(ctx) {
                         summary: 'No git repository detected — exposure could not be checked.',
                     });
                 }
-                const snippet = truncate(line.replace(value, redactSecret(value)).trim(), 200);
+                const snippet = truncate(line.replace(value, redactSecret(value, rule.severity)).trim(), 200);
                 findings.push({
                     id: findingId([rule.id, file.path, snippet, String(lineNo)]),
                     ruleId: rule.id,
@@ -490,7 +490,7 @@ async function scanGitHistory(ctx, treeHashes) {
     }
     const findings = [...records.values()].map((record) => {
         const shortSha = record.commit.slice(0, 10);
-        const redacted = redactSecret(record.value);
+        const redacted = redactSecret(record.value, record.rule.severity);
         const evidence = [
             {
                 kind: 'git',

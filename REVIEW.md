@@ -410,7 +410,7 @@ Fix applied: all three now keep the fallback but name the reason. `init` prints 
 | Category | Verdict |
 |---|---|
 | A01 Broken access control | **Fixed after this review** — P4-1 (no auth, arbitrary path), P4-2 (CSRF) and P6-6 (`X-Frame-Options: DENY` + `frame-ancestors 'none'` end the clickjacking path) |
-| A02 Cryptographic failures | **Finding** — P6-9 (artifacts at rest). No weak crypto in app code: `sha256` for fingerprints, `sha1` only for non-security ids |
+| A02 Cryptographic failures | **Residual, documented** — P6-9 is fixed after this review (owner-only artifacts, narrower `critical` redaction) but nothing at rest is encrypted, and `README.md` now says so. No weak crypto in app code: `sha256` for fingerprints, `sha1` only for non-security ids |
 | A03 Injection | **Clean for own code** — all SQL is prepared (`src/store/db.ts`), all subprocesses use `execFileSync`/`spawn` with argument arrays and no `shell: true` (verified across `src/`). The one injection-class defect is P6-3 (code injection via proofs) |
 | A04 Insecure design | **Finding** — no rate limiting on `/api/projects` or ignore endpoints. P4-1, P6-4 (proven semantics) and P6-7 (`minSeverity` false SHIP) are fixed after this review |
 | A05 Security misconfiguration | **Fixed after this review** — P6-6 adds CSP, `X-Frame-Options`, `nosniff` and `Referrer-Policy` to every response; P5-1 (verbose 500) was fixed earlier |
@@ -489,9 +489,10 @@ Suggested fix: add `npm audit --omit=dev --audit-level=moderate` as a CI step (a
 **6.2 Data encryption (at rest / in transit / payload)**
 
 ```
-[Medium] Scan artifacts persist credentials and code fragments unencrypted, with default file permissions
-File: src/report/markdown.ts:290-296 (`writeArtifacts`), src/store/db.ts:58-88, src/scan/secrets.ts:332 (`snippet`)
+[Medium] Scan artifacts persist credentials and code fragments unencrypted, with default file permissions (fixed after this review)
+File: src/report/markdown.ts:290-296 (`writeArtifacts`), src/store/db.ts:58-88, src/scan/secrets.ts:332 (`snippet`) — after the fix: `writePrivateFile` and `redactSecret` in `src/util.ts`, `writeArtifacts` in `src/report/markdown.ts`, the proof-harness write in `src/prove.ts`, and `openStore` in `src/store/db.ts`
 Category: Cryptographic failure (A02) / Data at rest
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   await writeFile(path.join(dir, 'last-scan.json'), `${JSON.stringify(result, null, 2)}\n`);
   await writeFile(path.join(root, 'SECURITY.md'), renderSecurity(result));
@@ -499,6 +500,8 @@ Evidence:
   `INSERT OR REPLACE INTO scans (..., report) VALUES (..., JSON.stringify(result))`
 Why it matters: `redactSecret` keeps the first 4 and last 2 characters (`src/util.ts:238-243`), so a 40-char AWS secret key stored in `last-scan.json`/SQLite leaks 12 bits of it plus its length and provider; `sast` findings store up to 200 characters of raw source (`src/scan/secrets.ts:332`, `src/scan/sast.ts` snippet); `.env`-adjacent findings include the matched assignment. These files are written with the process umask (typically 0644) into a directory that is often a bind mount (`docker-compose.yml:13`). There is no application-level encryption and no KMS/secrets-manager integration; nothing in this codebase claims otherwise, so this is a design gap rather than a broken promise — but for a tool whose output is "here is where your secrets are", it concentrates the target.
 Suggested fix: shorten the retained prefix/suffix to 2/0 characters for `critical` provider rules; write artifacts with `mode: 0o600`; add a documented note that `.shipcheck/` must be treated as sensitive; if the dashboard is to run multi-tenant, encrypt the `report` column with a key from `SHIPCHECK_KEY` (AES-256-GCM), not from the repo.
+
+Fix applied: the three unconditional suggestions. (a) `redactSecret(value, severity)` keeps 2 leading characters and no tail for a `critical` provider rule, and the existing 4 + last 2 for everything else; the masked run is still capped at 24, so the length is not disclosed exactly, and values of 8 characters or fewer are fully masked. The severity is passed at every call site (tree and history secret findings, the `.env`-style IaC snippet). (b) `.shipcheck/last-scan.json`, `.shipcheck/findings.md` and every generated proof harness go through a new `writePrivateFile`, which creates the file `0600` *and* `chmod`s it, because `mode` only applies on creation and an artifact left at 0644 by an earlier run would keep leaking; `openStore` tightens `shipcheck.db` the same way and SQLite gives the WAL/SHM files that mode. A failure is reported (`could not restrict … to 0600: …`) instead of swallowed, since silence here is the defect. `SECURITY.md` deliberately keeps the default mode: it is the artifact meant to be committed and reviewed, and it is documented as carrying the same redacted evidence. (c) `README.md` now says the `.shipcheck/` files quote redacted credentials, source excerpts and proof transcripts, are written owner-only, and are not encrypted — treat a shared volume, backup or image as sensitive. An Unreleased CHANGELOG entry says the same. Encryption with `SHIPCHECK_KEY` was not added: it is conditional in the finding on a multi-tenant dashboard, this is a single-operator local tool, and inventing key management without a consumer would be worse than naming the gap — which the docs now do. Verified on a fixture scan: `stat` reports `600` for `last-scan.json`, `findings.md`, the three proof harnesses and `shipcheck.db`, while `SECURITY.md` stays `664`; the critical Stripe snippet reads `sk••••…` (no tail) and the high `DATABASE_URL` finding still reads `S3cr••••••••rd`.
 ```
 
 Verdicts for the rest of 6.2: **no hardcoded keys** (checked: `src/` contains no literal credentials; the fixture key in `tests/scan.test.ts:296` is assembled at runtime for exactly this reason, and `tests/fixtures/vulnerable-app/.env` is gitignored — verified with `git check-ignore` and `git ls-files`). **No TLS verification disabled** (`rejectUnauthorized`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `strictSSL` appear only as detection patterns in `src/scan/sast.ts:375`, never as usage). **No client-side crypto theater.** **PGP: not applicable** (no PGP/asymmetric code). **Outbound calls are HTTPS by default** (`https://api.osv.dev`); the exception noted in P6-5 (a repo-chosen endpoint) is closed — the endpoint is now operator-set — and `SHIPCHECK_OSV_URL` may still be plain http for a local mirror.
@@ -625,7 +628,7 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High), P6-5, P6-6, P6-7 and two of the three P7 findings (one Medium, one Low) are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 1 Medium, 5 Low — 6 of 34 open**.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High), P6-5, P6-6, P6-7, P6-9 and two of the three P7 findings (one Medium, one Low) are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 0 Medium, 5 Low — 5 of 34 open**.
 
 Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). All three — availability (P2-1), the unauthenticated dashboard (P4-1/P4-2) and the `proven` label (P6-4) — are now closed, so no High remains open.
 
@@ -714,6 +717,9 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Test suite (after Phase 6 P6-6) | `npm test` | 24 tests, 24 pass (~5.9 s) — header assertions added to the dashboard test |
 | `minSeverity` false SHIP (after fix) | medium-only repo, `blockOn: ["medium"]`, `minSeverity: "high"` | NOT YET, exit 1, `blocking 1`, `counts.medium 1`, reason `medium iac/docker-root-user` (previously SHIP) |
 | Test suite (after Phase 6 P6-7) | `npm test` | 25 tests, 25 pass (~5.8 s) — verdict/count regression added |
+| Artifact permissions (after fix) | fixture scan, then `stat -c %a` | `last-scan.json`, `findings.md`, the three proofs and `shipcheck.db` are `600`; `SECURITY.md` keeps the default mode |
+| Critical redaction (after fix) | Stripe key and database URL in the fixture scan | `sk••••…` (2 chars, no tail) vs `S3cr••••••••rd` (4 + 2) |
+| Test suite (after Phase 6 P6-9) | `npm test` | 26 tests, 26 pass (~6.7 s) — permission and redaction assertions added |
 | Self-scan after the status fix | `scan . --json`, `report . --check` | SHIP, 0 blocking, score 90, 5 findings, 0 proven; committed `SECURITY.md` still matches after metadata masking |
 | Boolean flags | `serve --help --rescan`, `serve --host 0.0.0.0 --allow-remote` | both parse; neither is treated as a value flag |
 | `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |

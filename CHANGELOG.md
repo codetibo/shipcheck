@@ -11,6 +11,11 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 
 ### Changed
 
+- Scan artifacts under `.shipcheck/` and the generated proof harnesses are
+  written owner-only (`0600`), and the dashboard database is tightened the same
+  way. A `critical` secret now keeps two characters of context when redacted
+  instead of four. Nothing is encrypted — the directory is documented as
+  sensitive.
 - The OSV endpoint is operator configuration. `scan.osvApiUrl` in a repository
   config is named on stderr and ignored, because that file travels with the code
   being scanned and could aim the audit at a metadata service or an internal

@@ -50,7 +50,20 @@ export function projectId(projectPath: string): ProjectId {
 
 export function openStore(dataDir: string): Store {
   fs.mkdirSync(dataDir, { recursive: true });
-  const db = new DatabaseSync(path.join(dataDir, 'shipcheck.db'));
+  const file = path.join(dataDir, 'shipcheck.db');
+  const db = new DatabaseSync(file);
+  // The report column holds redacted credentials and source snippets. SQLite
+  // creates the WAL/SHM files with this file's mode, so tightening the database
+  // tightens the whole set. Best-effort: a mounted volume may not support it.
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch (error) {
+    // Non-fatal on a filesystem without POSIX modes, but not silent: the report
+    // column is the thing being protected.
+    console.error(
+      `shipcheck: could not restrict ${file} to 0600: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec(SCHEMA);
   return { db, dir: dataDir };

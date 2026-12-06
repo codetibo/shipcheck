@@ -190,6 +190,13 @@ shipcheck.config.json          policy
 artifacts and scan history do not churn the tree. Commit `SECURITY.md` if you
 want the status on the repo homepage.
 
+The `.shipcheck/` files quote redacted credentials, source excerpts and proof
+transcripts, so they are written owner-only (`0600`), as are the proof harnesses
+and the dashboard database. Treat the directory as sensitive: nothing in it is
+encrypted, so a shared volume, backup or container image carries that material.
+`SECURITY.md` is the artifact meant for review — it carries the same redacted
+evidence.
+
 ---
 
 ## Dashboard

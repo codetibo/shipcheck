@@ -495,6 +495,11 @@ test('a tracked secret is confirmed by exposure, not called proven without an ex
     'confirmed',
     'git tracking proves exposure, not validity: only an executed proof may be proven',
   );
+  assert.equal(
+    tracked.snippet?.includes(FAKE_STRIPE_KEY.slice(0, 4)),
+    false,
+    'a critical credential keeps two characters of context, not four',
+  );
   assert.ok(
     tracked.evidence.some(
       (evidence) => evidence.kind === 'git' && /tracked by git/.test(evidence.summary),
@@ -1209,4 +1214,32 @@ test('minSeverity hides findings from reports without unblocking the verdict', a
     expectedTotal,
     'only non-blocking findings below minSeverity stay hidden',
   );
+});
+
+test('scan artifacts, proofs and the dashboard database are owner-only', async () => {
+  const root = await copyFixture();
+  const result = await scan(root);
+
+  const modeOf = async (file: string): Promise<number> => (await fs.stat(file)).mode & 0o777;
+  assert.equal(await modeOf(path.join(root, '.shipcheck', 'last-scan.json')), 0o600);
+  assert.equal(await modeOf(path.join(root, '.shipcheck', 'findings.md')), 0o600);
+
+  const proofs = await fs.readdir(path.join(root, '.shipcheck', 'proofs'));
+  assert.ok(proofs.length > 0, 'the fixture produces proof harnesses');
+  for (const proof of proofs) {
+    assert.equal(await modeOf(path.join(root, '.shipcheck', 'proofs', proof)), 0o600, proof);
+  }
+
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-db-mode-'));
+  const store = openStore(dataDir);
+  try {
+    recordScan(store, result);
+    assert.equal(
+      await modeOf(path.join(dataDir, 'shipcheck.db')),
+      0o600,
+      'the report column holds redacted credentials too',
+    );
+  } finally {
+    store.db.close();
+  }
 });

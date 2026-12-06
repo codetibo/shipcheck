@@ -220,12 +220,19 @@ export function shannonEntropy(value) {
     }
     return entropy;
 }
-export function redactSecret(secret) {
+/**
+ * Keep enough context to recognise a credential, not enough to use it. A
+ * `critical` provider format (a live key, a private key block) keeps two leading
+ * characters and no tail; everything else keeps four and the last two. The
+ * masked run is capped, so the length is not disclosed exactly either.
+ */
+export function redactSecret(secret, severity = 'high') {
     if (secret.length <= 8)
         return '*'.repeat(secret.length);
-    const head = secret.slice(0, 4);
-    const tail = secret.slice(-2);
-    return `${head}${'•'.repeat(Math.min(24, Math.max(4, secret.length - 6)))}${tail}`;
+    const head = severity === 'critical' ? 2 : 4;
+    const tail = severity === 'critical' ? 0 : 2;
+    const masked = '•'.repeat(Math.min(24, Math.max(4, secret.length - head - tail)));
+    return `${secret.slice(0, head)}${masked}${tail > 0 ? secret.slice(-tail) : ''}`;
 }
 /* -------------------------------------------------------------------- time */
 export function nowIso() {
@@ -471,6 +478,19 @@ export async function ensureDir(dir) {
 export async function writeFile(file, content) {
     await ensureDir(path.dirname(file));
     await fs.writeFile(file, content, 'utf8');
+}
+/**
+ * Artifacts that quote credentials or source are written owner-only. `mode`
+ * only applies when the file is created, so an artifact left at 0644 by an
+ * older run is tightened too.
+ */
+export async function writePrivateFile(file, content) {
+    await ensureDir(path.dirname(file));
+    await fs.writeFile(file, content, { encoding: 'utf8', mode: 0o600 });
+    await fs.chmod(file, 0o600).catch((error) => {
+        // Non-fatal, but a silent failure would leave the artifact world-readable.
+        console.error(`shipcheck: could not restrict ${file} to 0600: ${error instanceof Error ? error.message : String(error)}`);
+    });
 }
 export async function pathExists(p) {
     try {

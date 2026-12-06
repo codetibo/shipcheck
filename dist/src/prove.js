@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import ts from 'typescript';
-import { ensureDir, truncate, writeFile } from './util.js';
+import { ensureDir, truncate, writePrivateFile } from './util.js';
 /**
  * Turning findings into proofs.
  *
@@ -250,7 +250,7 @@ export async function runProofs(root, findings, candidates, log) {
         generated++;
         const fileName = `${finding.id}.test.mjs`;
         const proofPath = path.join(dir, fileName);
-        await writeFile(proofPath, js);
+        await writePrivateFile(proofPath, js);
         // NODE_TEST_CONTEXT marks a child of a test runner; leaving it set makes
         // the harness skip its own run when shipcheck itself is executed by a test.
         const env = { ...process.env };

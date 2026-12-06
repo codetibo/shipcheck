@@ -201,7 +201,7 @@ export async function scanIac(ctx) {
             seen.add(key);
             const line = lines[hitLine - 1] ?? '';
             const snippet = truncate(rule.id === 'iac/docker-secret-env'
-                ? line.replace(/(=\s*)(\S+)/, (_m, prefix, value) => `${prefix}${redactSecret(value)}`)
+                ? line.replace(/(=\s*)(\S+)/, (_m, prefix, value) => `${prefix}${redactSecret(value, rule.severity)}`)
                 : line.trim(), 200);
             const evidence = [
                 {

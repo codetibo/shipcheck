@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { Finding, ScanResult, Severity } from '../types.js';
-import { ensureDir, severityRank, sortBySeverity, writeFile } from '../util.js';
+import { ensureDir, severityRank, sortBySeverity, writeFile, writePrivateFile } from '../util.js';
 
 const SEVERITY_LABEL: Record<Severity, string> = {
   critical: 'CRITICAL',
@@ -290,8 +290,10 @@ export function securityReportDrift(
 export async function writeArtifacts(root: string, result: ScanResult): Promise<void> {
   const dir = path.join(root, '.shipcheck');
   await ensureDir(dir);
-  await writeFile(path.join(dir, 'last-scan.json'), `${JSON.stringify(result, null, 2)}\n`);
-  await writeFile(path.join(dir, 'findings.md'), renderFindings(result));
+  // Both files quote redacted credentials and source lines; SECURITY.md is the
+  // artifact meant to be committed and reviewed, so it keeps the default mode.
+  await writePrivateFile(path.join(dir, 'last-scan.json'), `${JSON.stringify(result, null, 2)}\n`);
+  await writePrivateFile(path.join(dir, 'findings.md'), renderFindings(result));
   await writeFile(path.join(root, 'SECURITY.md'), renderSecurity(result));
 }
 
