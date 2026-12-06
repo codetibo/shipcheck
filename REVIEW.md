@@ -508,33 +508,42 @@ Verdicts for the rest of 6.2: **no hardcoded keys** (checked: `src/` contains no
 Current state: 13 tests, all pass, and they are better than typical — they assert behavior against a real filesystem, a real git repo, a real HTTP server and a mock OSV, not snapshots. The one test that could rot into a tautology (`securityReportDrift`) is deliberately asserted in both directions.
 
 ```
-[Medium] Type-boundary code is the least tested code in the repo
-File: tests/scan.test.ts (whole file); untested: src/scan/sca.ts:181-220 (`parsePnpmLock`, `parseYarnLock`), src/util.ts:24-58 (`globToRegExp`), src/config.ts:58-86 (`coercePolicy`), src/config.ts:152-162 (`ignoreExpired`)
+[Medium] Type-boundary code is the least tested code in the repo (fixed after this review)
+File: tests/scan.test.ts (whole file); untested: src/scan/sca.ts:181-220 (`parsePnpmLock`, `parseYarnLock`), src/util.ts:24-58 (`globToRegExp`), src/config.ts:58-86 (`coercePolicy`), src/config.ts:152-162 (`ignoreExpired`) — after the fix: the five tests under “unit boundaries” at the end of `tests/scan.test.ts`
 Category: Testing
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `parsePnpmLock` and `parseYarnLock` have zero call sites in tests (grep); the file parses package-lock (fixture), requirements.txt, poetry.lock, pom.xml, go.mod and Gemfile.lock — 6 of 8 manifest parsers.
 Why it matters: pnpm and yarn are two of the three most common Node package managers; a parsing bug there yields `status: 'skipped'` with a reassuring "No pinned package versions found" detail, which is a *non-blocking* scanner status (`src/verdict.ts:118` only escalates `error`). So a broken pnpm parse produces SHIP with no dependency audit. `ignoreExpired`'s end-of-day rounding (`UTCHours(23,59,59,999)`) is also untested against its own reimplementation at `src/verdict.ts:166` — which is how P1-…(expiredIgnores) drifted.
 Suggested fix: one table-driven test per parser with a 10-line fixture string (cheap, no I/O); a boundary test for `ignoreExpired` at 23:59:59.999Z and 00:00:00.000Z; a property-ish test for `globToRegExp` against `.gitignore`-style patterns.
+
+Fix applied: each gap is covered, and the parsers are exercised through `scanSca` on a lockfile on disk rather than by exporting internals, so the test also proves the discovery path picks the right file and that the resolved versions reach the OSV query. pnpm: a lock with `importers:` (ignored), `lodash@4.17.20`, `/@scope/pkg@1.2.3`, a peer-suffixed `react-dom@18.2.0(react@18.2.0)` and a `file:../local-pkg` entry audits exactly three npm packages — the peer suffix is stripped, the path entry is skipped. yarn: a multi-selector key (`lodash@^4.17.20, lodash@~4.17.19:`) yields one package at 4.17.20, a quoted scoped key resolves to `@scope/pkg`, and a `file:` version is rejected. `globToRegExp` gets a 16-case table covering `**/`, `src/**/*.ts`, a bare `*` that must not cross `/`, `?`, `{js,ts}` and a literal unbalanced `{`. `ignoreExpired` is pinned at 23:59:59.999Z (still ignored) and 00:00:00.000Z (expired), an explicit timestamp (normalised to end of day), and the no-expiry / invalid-date fallbacks. Config coercion is tested through `loadConfig` with stderr captured so the warnings can be asserted instead of printed: unknown severities dropped while valid ones survive, a non-boolean and a misspelt severity keep their defaults, an ignore without a written reason is dropped, a non-numeric `scan` limit keeps the default, and valid values (`sast: false`, string-only `ignore` patterns) still apply.
 ```
 
 ```
-[Low] Mocks are typed as `unknown`, so contract drift cannot be detected
-File: tests/scan.test.ts:397-430 (`startOsvMock`), 383-395 (`pypiAdvisory`)
+[Low] Mocks are typed as `unknown`, so contract drift cannot be detected (fixed after this review)
+File: tests/scan.test.ts:397-430 (`startOsvMock`), 383-395 (`pypiAdvisory`) — after the fix: `OsvBatchEntry`, `advisory()` and `startOsvMock` in the same file, typed against the now-exported `OsvVuln`/`Ecosystem` in `src/scan/sca.ts`
 Category: Testing / Mock discipline
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   async function startOsvMock(respond: (query: OsvQuery) => unknown, details: Record<string, unknown> = {})
   ...
   function pypiAdvisory(id, name, fixed) { ... package: { name, ecosystem: 'PyPI' } ... }
 Why it matters: `pypiAdvisory` is reused for the Maven, Go and RubyGems advisories in the polyglot test, so the mock advertises ecosystem `PyPI` for `org.apache.logging.log4j:log4j-core`; the production matcher happens to ignore ecosystem in `fixedVersion`, so the test passes today and would keep passing if the matcher started requiring a correct ecosystem. `respond` returning `unknown` means a malformed OSV body shape is only caught if a production path happens to throw.
 Suggested fix: type the mock against `OsvVuln` (export the interface or a narrow `Pick`), and derive the advisory's `ecosystem` from the package under test.
+
+Fix applied: `OsvVuln`, `OsvEvent` and `Ecosystem` are exported from `src/scan/sca.ts`, and the mock is typed against them. `respond` now returns `OsvBatchEntry | undefined` — `vulns` is `Array<Pick<OsvVuln, 'id'>>` plus `next_page_token`, which is exactly the batch contract, so a wrong shape fails the typecheck instead of sliding through `unknown`. `details` is `Record<string, OsvVuln>` and `OsvQuery.package.ecosystem` is `Ecosystem`, not `string`. The single `advisory(id, name, fixed, ecosystem)` factory replaces the PyPI-only helper, so the polyglot test now advertises `Maven`, `Go` and `RubyGems` for their own packages (with `pypiAdvisory` kept as a one-line PyPI alias), and a loop asserts that every served advisory names the same name and ecosystem the scanner queried — the test would now fail if the matcher started requiring a correct ecosystem.
 ```
 
 ```
 [Low] No type-level tests for the exported surface
 File: n/a (no `tsd`/`expect-type`/`@ts-expect-error` assertions)
 Category: Testing
+Status: CLOSED — not applicable after the P1-3 decision (see note)
 Evidence: no occurrence of `@ts-expect-error` or `@ts-ignore` anywhere in `src/` or `tests/`.
 Why it matters: there is no enforced check that the public types behave; combined with P1-3 (no `declaration` output) the "library" surface is completely unverified. Moot until P1-3 is fixed, then worth adding.
 Suggested fix: after fixing P1-3, a single `tests/types.test-d.ts` with `expectType` assertions on the public exports.
+
+Note (closure): this finding was conditional on how P1-3 was resolved — "moot until P1-3 is fixed, then worth adding". P1-3 was fixed by deleting the phantom `main`/`types` entry points and documenting the package as CLI-only, so there is no published type surface to enforce: `npm pack` ships no `.d.ts`, and the only consumers of `src/` are this repo's own tests and the compiled CLI. Adding `tsd`/`expect-type` would mean a new devDependency asserting the shape of internal modules that the runtime tests already import and exercise, which is the opposite of what the finding was about. No type-level harness was added; if a library entry point is ever reintroduced, this reopens with it.
 ```
 
 ### Phase 8 — Dependency & Build Hygiene
@@ -607,7 +616,7 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low) and P6-4 (the last High) are fixed in the commits that add this note, so the current open posture is **0 Critical, 0 High, 5 Medium, 7 Low — 12 of 34 open**.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High) and two of the three P7 findings (one Medium, one Low) are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 4 Medium, 5 Low — 9 of 34 open**.
 
 Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). All three — availability (P2-1), the unauthenticated dashboard (P4-1/P4-2) and the `proven` label (P6-4) — are now closed, so no High remains open.
 
@@ -619,7 +628,7 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | 2 | **Make the server crash-proof and the verdict fail-closed** — P2-1 **done** (URL parsing moved inside the `try`, `clientError` handler, caught handler promise) and P2-2 **done** (async proof children, serialised scans). Remaining: compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P3) | **S** | Both are small diffs with enormous downside. The one-request DoS was trivially reproducible and is now closed; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
 | 3 | **Stop executing repo-derived code with the CI environment** — scrub `env` for the proof child, run proofs in a child with a bounded env, or gate proofs off by default for untrusted sources; remove the “safe to run, imports nothing” claim in `src/prove.ts:13` (P6-3) | **M** | Requires a malicious repository, which is precisely the input a PR security gate accepts. `vm` is documented as not a security boundary and `env: {...process.env}` hands the child every secret the runner holds. Blast radius is CI credentials; likelihood is low but the class of attacker is exactly the one being scanned for. |
 | 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** — all three **done**: P3-2/P3-3 (artifact validation, config problems now named on stderr), P6-4 (`proven` now requires an executed proof, and the label says so) | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
-| 5 | **Fix the publishable surface and the parsers with zero coverage** — P1-3 **done**: the phantom `main`/`types` are gone and the package is documented CLI-only. Remaining: `VERSION`, lockfile metadata (P8-2, P8-1); add pnpm/yarn/`globToRegExp`/`ignoreExpired` tests (P7-1) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
+| 5 | **Fix the publishable surface and the parsers with zero coverage** — P1-3 **done**: the phantom `main`/`types` are gone and the package is documented CLI-only. P7-1 **done** (pnpm, yarn, `globToRegExp`, `ignoreExpired` and config coercion are covered). Remaining: `VERSION`, lockfile metadata (P8-2, P8-1) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
 
 ## 7. What's Done Well
 
@@ -683,6 +692,12 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Test suite (after Phase 5) | `npm test` | 16 tests, 16 pass (~6.0 s) |
 | Status semantics (after fix) | tracked Stripe key in a temp git repo, OSV mock, `scan . --json` | tracked key `confirmed` with `git` exposure evidence; advisory match `confirmed`; `counts.proven` 0 when nothing executed |
 | Test suite (after Phase 6 P6-4) | `npm test` | 17 tests, 17 pass (~6.0 s) — tracked-secret regression added |
+| Parser coverage (after fix, Phase 7) | `npm test` — pnpm and yarn lockfiles through `scanSca` | pnpm: 3 npm queries (peer suffix stripped, `file:` skipped); yarn: 2 (multi-selector key collapsed, `file:` rejected) |
+| Glob boundary (after fix, Phase 7) | 16 `globToRegExp` cases in `npm test` | all pass; `*` does not cross `/`, `**/` matches zero or more segments |
+| Ignore expiry boundary (after fix, Phase 7) | `ignoreExpired` at 23:59:59.999Z and 00:00:00.000Z | still ignored, then expired; an explicit timestamp normalises to end of day |
+| Config coercion (after fix, Phase 7) | `loadConfig` with mistyped `scan`/`policy` keys, stderr captured | each problem named, defaults kept, valid values applied |
+| Mock contract (after fix, Phase 7) | `tsc -p tsconfig.json --noEmit`, polyglot test | mock returns `OsvBatchEntry`, advisories carry Maven/Go/RubyGems and are asserted to match the queried ecosystem |
+| Test suite (after Phase 7) | `npm test` | 22 tests, 22 pass (~6.1 s) — five added |
 | Self-scan after the status fix | `scan . --json`, `report . --check` | SHIP, 0 blocking, score 90, 5 findings, 0 proven; committed `SECURITY.md` still matches after metadata masking |
 | Boolean flags | `serve --help --rescan`, `serve --host 0.0.0.0 --allow-remote` | both parse; neither is treated as a value flag |
 | `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |

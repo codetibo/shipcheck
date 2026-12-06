@@ -5,15 +5,16 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { emptyConfig } from '../src/config.js';
+import { emptyConfig, ignoreExpired, loadConfig } from '../src/config.js';
 import { securityReportDrift } from '../src/report/markdown.js';
 import { saveBaseline, runScan } from '../src/scan/index.js';
 import { scanSca } from '../src/scan/sca.js';
+import type { Ecosystem, OsvVuln } from '../src/scan/sca.js';
 import { startServer } from '../src/server/server.js';
 import { openStore, recordScan } from '../src/store/db.js';
 import { asScanId } from '../src/types.js';
 import type { ScanContext, ScanResult } from '../src/types.js';
-import { scanConfigDefaults } from '../src/util.js';
+import { globToRegExp, scanConfigDefaults } from '../src/util.js';
 
 const FIXTURE = path.resolve('tests/fixtures/vulnerable-app');
 
@@ -533,27 +534,36 @@ test('a shallow clone is reported as an incomplete history, not a pass', async (
 /* ------------------------------------------------------------ python */
 
 interface OsvQuery {
-  package: { name: string; ecosystem: string };
+  package: { name: string; ecosystem: Ecosystem };
   version: string;
 }
 
-function pypiAdvisory(id: string, name: string, fixed: string) {
+/** The shape `querybatch` answers with: ids only, hydrated by a second fetch. */
+interface OsvBatchEntry {
+  vulns?: Array<Pick<OsvVuln, 'id'>>;
+  next_page_token?: string;
+}
+
+function advisory(id: string, name: string, fixed: string, ecosystem: Ecosystem): OsvVuln {
   return {
     id,
     summary: `Known issue in ${name}`,
     database_specific: { severity: 'HIGH' },
     affected: [
       {
-        package: { name, ecosystem: 'PyPI' },
+        package: { name, ecosystem },
         ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed }] }],
       },
     ],
   };
 }
 
+const pypiAdvisory = (id: string, name: string, fixed: string): OsvVuln =>
+  advisory(id, name, fixed, 'PyPI');
+
 async function startOsvMock(
-  respond: (query: OsvQuery) => unknown,
-  details: Record<string, unknown> = {},
+  respond: (query: OsvQuery) => OsvBatchEntry | undefined,
+  details: Record<string, OsvVuln> = {},
 ) {
   const queries: OsvQuery[] = [];
   const detailRequests: string[] = [];
@@ -594,7 +604,7 @@ async function startOsvMock(
   };
 }
 
-async function pythonContext(root: string, osvApiUrl: string): Promise<ScanContext> {
+async function scaContext(root: string, osvApiUrl: string): Promise<ScanContext> {
   const config = emptyConfig('python-fixture');
   config.scan = { ...scanConfigDefaults(), osvApiUrl };
   return { root, config, log: () => {}, files: async () => [] };
@@ -607,13 +617,13 @@ test('Python requirements.txt resolves pinned versions and maps PyPI advisories'
     'Django==4.2.0\nrequests==2.31.0\nflask>=3.0  # range, not auditable\n-r base.txt\n',
   );
 
-  const advisory = pypiAdvisory('GHSA-py-1', 'django', '4.2.1');
+  const advisoryRecord = pypiAdvisory('GHSA-py-1', 'django', '4.2.1');
   const mock = await startOsvMock(
-    (query) => (query.package.name === 'django' ? { vulns: [{ id: advisory.id }] } : {}),
-    { [advisory.id]: advisory },
+    (query) => (query.package.name === 'django' ? { vulns: [{ id: advisoryRecord.id }] } : {}),
+    { [advisoryRecord.id]: advisoryRecord },
   );
   try {
-    const result = await scanSca(await pythonContext(root, mock.url));
+    const result = await scanSca(await scaContext(root, mock.url));
     assert.equal(result.status, 'ok');
     assert.deepEqual(mock.detailRequests, ['GHSA-py-1'], 'batch ids must be hydrated');
     assert.equal(mock.queries.length, 2, 'only pinned requirements are auditable');
@@ -651,7 +661,7 @@ test('poetry.lock is parsed for PyPI packages', async () => {
     ].join('\n'),
   );
 
-  const advisory = {
+  const advisoryRecord = {
     id: 'GHSA-py-2',
     summary: 'Known issue in django',
     severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }],
@@ -665,11 +675,11 @@ test('poetry.lock is parsed for PyPI packages', async () => {
     ],
   };
   const mock = await startOsvMock(
-    (query) => (query.package.name === 'django' ? { vulns: [{ id: advisory.id }] } : {}),
-    { [advisory.id]: advisory },
+    (query) => (query.package.name === 'django' ? { vulns: [{ id: advisoryRecord.id }] } : {}),
+    { [advisoryRecord.id]: advisoryRecord },
   );
   try {
-    const result = await scanSca(await pythonContext(root, mock.url));
+    const result = await scanSca(await scaContext(root, mock.url));
     assert.equal(result.status, 'ok');
     assert.deepEqual(mock.queries.map((query) => query.package.name).sort(), ['asgiref', 'django']);
     assert.ok(mock.queries.every((query) => query.package.ecosystem === 'PyPI'));
@@ -700,10 +710,10 @@ test('Maven, Go and RubyGems manifests are audited through OSV', async () => {
   );
   await fs.writeFile(path.join(root, 'Gemfile'), 'source "https://rubygems.org"\ngem "rack"\n');
 
-  const advisories: Record<string, unknown> = {
-    'GHSA-mvn': pypiAdvisory('GHSA-mvn', 'org.apache.logging.log4j:log4j-core', '2.17.1'),
-    'GHSA-go': pypiAdvisory('GHSA-go', 'github.com/gin-gonic/gin', '1.7.0'),
-    'GHSA-ruby': pypiAdvisory('GHSA-ruby', 'rack', '2.2.6'),
+  const advisories: Record<string, OsvVuln> = {
+    'GHSA-mvn': advisory('GHSA-mvn', 'org.apache.logging.log4j:log4j-core', '2.17.1', 'Maven'),
+    'GHSA-go': advisory('GHSA-go', 'github.com/gin-gonic/gin', '1.7.0', 'Go'),
+    'GHSA-ruby': advisory('GHSA-ruby', 'rack', '2.2.6', 'RubyGems'),
   };
   const advisoryIdFor: Record<string, string> = {
     'org.apache.logging.log4j:log4j-core': 'GHSA-mvn',
@@ -718,7 +728,7 @@ test('Maven, Go and RubyGems manifests are audited through OSV', async () => {
     advisories,
   );
   try {
-    const result = await scanSca(await pythonContext(root, mock.url));
+    const result = await scanSca(await scaContext(root, mock.url));
     assert.equal(result.status, 'ok');
     assert.deepEqual(
       [...new Set(mock.queries.map((query) => query.package.ecosystem))].sort(),
@@ -730,6 +740,17 @@ test('Maven, Go and RubyGems manifests are audited through OSV', async () => {
       ['github.com/gin-gonic/gin', 'github.com/stretchr/testify', 'org.apache.logging.log4j:log4j-core', 'rack'],
       'test-scope Maven deps are skipped, indirect Go deps are audited',
     );
+    for (const detail of Object.values(advisories)) {
+      const affected = detail.affected?.[0]?.package;
+      assert.ok(
+        mock.queries.some(
+          (query) =>
+            query.package.name === affected?.name &&
+            query.package.ecosystem === affected?.ecosystem,
+        ),
+        `the mock advisory for ${affected?.name} must name the ecosystem it is served for`,
+      );
+    }
 
     assert.equal(result.findings.length, 3);
     const maven = result.findings.find((finding) => finding.dependency?.ecosystem === 'Maven')!;
@@ -901,4 +922,207 @@ test('the committed report check ignores run metadata and catches real drift', a
   const drift = securityReportDrift(stale, result);
   assert.ok(drift.differences >= 1, 'a changed verdict must count as drift');
   assert.match(drift.details.join('\n'), /line \d+/);
+});
+
+/* ------------------------------------------------------ unit boundaries */
+
+test('pnpm-lock.yaml resolves scoped, peer-suffixed and path entries', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-pnpm-'));
+  await fs.writeFile(
+    path.join(root, 'package.json'),
+    JSON.stringify({ name: 'pnpm-fixture', dependencies: { lodash: '^4.17.20' } }),
+  );
+  await fs.writeFile(
+    path.join(root, 'pnpm-lock.yaml'),
+    [
+      "lockfileVersion: '9.0'",
+      '',
+      'importers:',
+      '',
+      '  .:',
+      '    dependencies:',
+      '      lodash:',
+      '        specifier: ^4.17.20',
+      '        version: 4.17.20',
+      '',
+      'packages:',
+      '',
+      '  lodash@4.17.20:',
+      '    resolution: {integrity: sha512-lodash}',
+      '',
+      '  /@scope/pkg@1.2.3:',
+      '    resolution: {integrity: sha512-scoped}',
+      '',
+      '  react-dom@18.2.0(react@18.2.0):',
+      '    resolution: {integrity: sha512-dom}',
+      '',
+      '  file:../local-pkg:',
+      '    resolution: {directory: ../local-pkg, type: directory}',
+      '',
+    ].join('\n'),
+  );
+
+  const mock = await startOsvMock(() => undefined);
+  try {
+    const result = await scanSca(await scaContext(root, mock.url));
+    assert.equal(result.status, 'ok');
+    assert.deepEqual(
+      mock.queries.map((query) => `${query.package.name}@${query.version}`).sort(),
+      ['@scope/pkg@1.2.3', 'lodash@4.17.20', 'react-dom@18.2.0'],
+      'peer suffixes are stripped and path entries are not versions',
+    );
+    assert.ok(mock.queries.every((query) => query.package.ecosystem === 'npm'));
+    assert.equal(result.findings.length, 0);
+  } finally {
+    mock.close();
+  }
+});
+
+test('yarn.lock resolves scoped keys and the first selector of a multi-key block', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-yarn-'));
+  await fs.writeFile(
+    path.join(root, 'yarn.lock'),
+    [
+      '# yarn lockfile v1',
+      '',
+      'lodash@^4.17.20, lodash@~4.17.19:',
+      '  version "4.17.20"',
+      '  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.20.tgz"',
+      '',
+      '"@scope/pkg@^1.0.0":',
+      '  version "1.2.3"',
+      '  resolved "https://registry.yarnpkg.com/@scope/pkg/-/pkg-1.2.3.tgz"',
+      '',
+      'left-pad@^1.0.0:',
+      '  version "file:../left-pad"',
+      '',
+    ].join('\n'),
+  );
+
+  const mock = await startOsvMock(() => undefined);
+  try {
+    const result = await scanSca(await scaContext(root, mock.url));
+    assert.equal(result.status, 'ok');
+    assert.deepEqual(
+      mock.queries.map((query) => `${query.package.name}@${query.version}`).sort(),
+      ['@scope/pkg@1.2.3', 'lodash@4.17.20'],
+      'a multi-selector block is one package, and file: versions are not auditable',
+    );
+    assert.ok(mock.queries.every((query) => query.package.ecosystem === 'npm'));
+  } finally {
+    mock.close();
+  }
+});
+
+test('glob patterns map to anchored regexes that never cross a path separator', () => {
+  const cases: Array<[pattern: string, target: string, expected: boolean]> = [
+    ['**/node_modules/**', 'node_modules/a/b.js', true],
+    ['**/node_modules/**', 'src/node_modules/b.js', true],
+    ['**/node_modules/**', 'src/nested/b.js', false],
+    ['src/**/*.ts', 'src/a.ts', true],
+    ['src/**/*.ts', 'src/x/y.ts', true],
+    ['src/**/*.ts', 'test/a.ts', false],
+    ['src/*.ts', 'src/a/b.ts', false],
+    ['**/*.test.ts', 'a.test.ts', true],
+    ['**/*.test.ts', 'deep/a.test.ts', true],
+    ['*.{js,ts}', 'a.ts', true],
+    ['*.{js,ts}', 'a.jsx', false],
+    ['file?.txt', 'file1.txt', true],
+    ['file?.txt', 'file12.txt', false],
+    ['a.b', 'a.b', true],
+    ['a.b', 'axb', false],
+    ['{unclosed', '{unclosed', true],
+  ];
+  for (const [pattern, target, expected] of cases) {
+    assert.equal(
+      globToRegExp(pattern).test(target),
+      expected,
+      `${pattern} should ${expected ? 'match' : 'not match'} ${target}`,
+    );
+  }
+});
+
+test('an ignore stays in force through the end of its UTC expiry day', () => {
+  const rule = { rules: ['sast/*'], reason: 'legacy uploader', expires: '2027-03-01' };
+  assert.equal(ignoreExpired(rule, new Date('2027-03-01T12:00:00.000Z')), false);
+  assert.equal(
+    ignoreExpired(rule, new Date('2027-03-01T23:59:59.999Z')),
+    false,
+    'the last millisecond of the stated day is still inside the ignore',
+  );
+  assert.equal(ignoreExpired(rule, new Date('2027-03-02T00:00:00.000Z')), true);
+  assert.equal(
+    ignoreExpired({ ...rule, expires: '2027-03-01T09:00:00Z' }, new Date('2027-03-01T22:00:00Z')),
+    false,
+    'a timestamp is normalised to the end of its UTC day, not used as-is',
+  );
+  assert.equal(ignoreExpired({ ...rule, expires: undefined }, new Date('2030-01-01T00:00:00.000Z')), false);
+  assert.equal(ignoreExpired({ ...rule, expires: 'not-a-date' }, new Date('2030-01-01T00:00:00.000Z')), false);
+});
+
+/** Collect the warnings a config load writes, without printing them in the test log. */
+function captureStderr(): { output: string[]; restore: () => void } {
+  const output: string[] = [];
+  const stream = process.stderr as { write: typeof process.stderr.write };
+  const original = stream.write;
+  stream.write = (chunk: string | Uint8Array) => {
+    output.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+    return true;
+  };
+  return {
+    output,
+    restore: () => {
+      stream.write = original;
+    },
+  };
+}
+
+test('config coercion keeps valid values, defaults the rest, and names each problem', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-coerce-'));
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'coerce-fixture' }));
+  await fs.writeFile(
+    path.join(root, 'shipcheck.config.json'),
+    JSON.stringify({
+      version: 1,
+      scan: { maxFiles: 'lots', sast: false, ignore: ['dist/**', 42] },
+      policy: {
+        blockOn: ['critical', 'High', 7],
+        suspectedBlocks: 'yes',
+        minSeverity: 'High',
+        ignore: [
+          { rules: ['sast/*'], reason: 'reviewed in SEC-412', expires: '2999-01-01' },
+          { rules: ['sca/*'], reason: 'permanent' },
+          { rules: ['iac/*'] },
+        ],
+      },
+    }),
+  );
+
+  const stderr = captureStderr();
+  const config = await (async () => {
+    try {
+      return await loadConfig(root);
+    } finally {
+      stderr.restore();
+    }
+  })();
+
+  assert.deepEqual(config.policy.blockOn, ['critical'], 'valid severities survive, unknown ones are dropped');
+  assert.equal(config.policy.suspectedBlocks, false, 'a non-boolean keeps the default');
+  assert.equal(config.policy.minSeverity, 'low', 'a misspelt severity keeps the default');
+  assert.deepEqual(
+    config.policy.ignore.map((rule) => rule.reason),
+    ['reviewed in SEC-412', 'permanent'],
+    'an ignore without a written reason is dropped',
+  );
+  assert.equal(config.scan.sast, false, 'valid booleans still apply');
+  assert.equal(config.scan.maxFiles, scanConfigDefaults().maxFiles, 'a non-numeric limit keeps the default');
+  assert.deepEqual(config.scan.ignore, ['dist/**'], 'non-string patterns are dropped');
+
+  const warnings = stderr.output.join('');
+  assert.match(warnings, /"policy\.blockOn" has unknown severities \["High",7\]/);
+  assert.match(warnings, /"policy\.suspectedBlocks" should be a boolean/);
+  assert.match(warnings, /"policy\.minSeverity" is not a severity \("High"\)/);
+  assert.match(warnings, /"policy\.ignore\[2\]" has no written reason/);
+  assert.match(warnings, /"scan\.maxFiles" should be number, got string/);
 });

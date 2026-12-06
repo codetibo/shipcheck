@@ -28,7 +28,7 @@ import {
  * the version that is actually resolved.
  */
 
-type Ecosystem = 'npm' | 'PyPI' | 'Maven' | 'Go' | 'RubyGems';
+export type Ecosystem = 'npm' | 'PyPI' | 'Maven' | 'Go' | 'RubyGems';
 
 type ManifestKind =
   | 'package-lock'
@@ -417,13 +417,14 @@ async function npmDirectDependencies(root: string): Promise<Set<string>> {
 
 /* ------------------------------------------------------------------- OSV */
 
-interface OsvEvent {
+export interface OsvEvent {
   introduced?: string;
   fixed?: string;
   last_affected?: string;
 }
 
-interface OsvVuln {
+/** Exported so tests and callers can type an advisory instead of guessing. */
+export interface OsvVuln {
   id: string;
   summary?: string;
   details?: string;
