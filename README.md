@@ -377,7 +377,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # history scanning needs the commits, not just HEAD
-      - uses: codetibo/shipcheck@v0.1.0
+      - uses: codetibo/shipcheck@v0.2.0
         with:
           comment: true
           fail-on-verdict: true
@@ -405,7 +405,7 @@ credentials.
 
 ### Releases
 
-Pin a tag (`@v0.1.0`) rather than a branch, so a scan cannot change under you.
+Pin a tag (`@v0.2.0`) rather than a branch, so a scan cannot change under you.
 Every release is an annotated semantic-version tag with notes taken from
 [`CHANGELOG.md`](CHANGELOG.md), which lists what changed in the CLI, the action
 and the dashboard together.

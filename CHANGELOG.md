@@ -5,9 +5,11 @@ from the same tag.
 
 The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Action
-users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
+users can pin a tag: `uses: codetibo/shipcheck@v0.2.0`.
 
 ## [Unreleased]
+
+## [0.2.0] — 2026-12-06
 
 ### Added
 
@@ -51,8 +53,8 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 - Scan artifacts under `.shipcheck/` and the generated proof harnesses are
   written owner-only (`0600`), and the dashboard database is tightened the same
   way. A `critical` secret now keeps two characters of context when redacted
-  instead of four. Nothing is encrypted — the directory is documented as
-  sensitive.
+  instead of four. Encryption is opt-in through `SHIPCHECK_KEY` (see Added);
+  without it the directory is plaintext and documented as sensitive.
 - The OSV endpoint is operator configuration. `scan.osvApiUrl` in a repository
   config is named on stderr and ignored, because that file travels with the code
   being scanned and could aim the audit at a metadata service or an internal
@@ -134,7 +136,8 @@ First public release.
 - Scanner failures block unless `--offline` is passed, so a broken audit cannot
   look green.
 
-[Unreleased]: https://github.com/codetibo/shipcheck/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/codetibo/shipcheck/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/codetibo/shipcheck/releases/tag/v0.2.0
 [0.1.2]: https://github.com/codetibo/shipcheck/releases/tag/v0.1.2
 [0.1.1]: https://github.com/codetibo/shipcheck/releases/tag/v0.1.1
 [0.1.0]: https://github.com/codetibo/shipcheck/releases/tag/v0.1.0

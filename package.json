@@ -1,6 +1,6 @@
 {
   "name": "shipcheck",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Self-hosted security auditing for codebases. Scan secrets, SAST and dependencies, prove what is real, and get a SHIP / NOT YET verdict.",
   "type": "module",
   "license": "MIT",
