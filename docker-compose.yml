@@ -15,12 +15,16 @@ services:
       SHIPCHECK_DATA_DIR: /data
       SHIPCHECK_HOST: 0.0.0.0
       SHIPCHECK_PORT: 4173
+      # Shared dashboard secret. Required because the port is published.
+      # Generate one: SHIPCHECK_TOKEN=$(openssl rand -hex 24)
+      SHIPCHECK_TOKEN: "${SHIPCHECK_TOKEN:-}"
       # Set to 1 to skip the OSV dependency audit (air-gapped).
       SHIPCHECK_OFFLINE: "${SHIPCHECK_OFFLINE:-}"
     command:
       - serve
       - --host
       - 0.0.0.0
+      - --allow-remote
       - --data-dir
       - /data
       - --register

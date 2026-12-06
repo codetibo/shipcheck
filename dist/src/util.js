@@ -288,6 +288,8 @@ const BOOLEAN_FLAGS = new Set([
     'all',
     'open',
     'check',
+    'rescan',
+    'allow-remote',
 ]);
 export function parseArgs(argv) {
     const flags = {};

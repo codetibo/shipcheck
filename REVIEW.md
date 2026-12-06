@@ -7,11 +7,11 @@ Environment used: Node v24.21.0. Checks actually run: `tsc -p tsconfig.json --no
 
 ## 1. Executive Summary
 
-TypeScript discipline in the *application* code is genuinely good — `strict` is on, there is not a single `as any` or `@ts-ignore` in `src/`, and boundary values are narrowed with hand-written `typeof` checks rather than smuggled through. The problem is not type laxity, it is that the type system is being used as the security model. The tool's two most privileged surfaces — the dashboard HTTP API and the dynamic proof runner — take input that is fully attacker-controlled in the workflows the product advertises (a container published on `0.0.0.0`, and CI scanning a fork PR) and assume a trusted operator instead. I confirmed two of those defects at runtime: one HTTP request with a malformed `Host` header terminated the process (P2-1 — **fixed after this review and re-verified**, see the finding and the verification log), and a state-changing endpoint still accepts a `text/plain` cross-site request (P4-2 — open).
+TypeScript discipline in the *application* code is genuinely good — `strict` is on, there is not a single `as any` or `@ts-ignore` in `src/`, and boundary values are narrowed with hand-written `typeof` checks rather than smuggled through. The problem is not type laxity, it is that the type system is being used as the security model. The tool's two most privileged surfaces — the dashboard HTTP API and the dynamic proof runner — take input that is fully attacker-controlled in the workflows the product advertises (a container published on `0.0.0.0`, and CI scanning a fork PR) and assumed a trusted operator instead. I confirmed two of those defects at runtime: one HTTP request with a malformed `Host` header terminated the process (P2-1 — **fixed after this review and re-verified**, see the finding and the verification log), and a state-changing endpoint accepted a `text/plain` cross-site request (P4-2 — **fixed after this review together with the missing authentication, P4-1**). The proof runner still executes repository-derived code with the runner's environment (P6-3 — open).
 
 Separately, the verdict logic has holes that produce exactly the failure this product exists to prevent: `minSeverity` removes findings from the blocking calculation, scan truncation and file-skip counts never reach the verdict, and a malformed config file silently reverts to default policy. A repository can therefore be reported SHIP while configured, or while large parts of it were never read.
 
-The published package metadata also claimed entry points that did not exist: `main` and `types` pointed at files no build produces, so the npm artifact was a working CLI but not an importable library. Those fields are gone after this review and the package is documented as CLI-only (P1-3). Calibrated verdict: **not mergeable as a security product at v0.1.x without items 1–4 of the priority list below**; the scanning engine itself is better than the average heuristic scanner and is worth keeping.
+The published package metadata also claimed entry points that did not exist: `main` and `types` pointed at files no build produces, so the npm artifact was a working CLI but not an importable library. Those fields are gone after this review and the package is documented as CLI-only (P1-3). Calibrated verdict: **the dashboard surface is now defensible, but this is not mergeable as a security product at v0.1.x until the proof runner stops executing repository-derived code with the runner's environment (item 3 of the priority list)**; the scanning engine itself is better than the average heuristic scanner and is worth keeping.
 
 ---
 
@@ -281,12 +281,13 @@ Fix applied: `envFlag()` reads booleans from an explicit vocabulary (`1/true/yes
 
 ### Phase 4 — Framework & Runtime-Specific
 
-No React/Next.js. Runtime is `node:http` + `node:sqlite`. Sections that do not apply: Server Components, `useEffect` deps, JSX keys, request-handler generics from a framework, Prisma/Drizzle. Applicable findings below.
+No React/Next.js. Runtime is `node:http` + `node:sqlite`. Sections that do not apply: Server Components, `useEffect` deps, JSX keys, request-handler generics from a framework, Prisma/Drizzle. Applicable findings below; **all four are fixed after this review**.
 
 ```
-[Critical] The dashboard has no authentication and takes the scan path from the request body
-File: src/server/server.ts:154-167, 219-238, 242-281; exposure in docker-compose.yml:6-7, 16, Dockerfile:11-13
+[Critical] The dashboard has no authentication and takes the scan path from the request body (fixed after this review)
+File: src/server/server.ts:154-167, 219-238, 242-281; exposure in docker-compose.yml:6-7, 16, Dockerfile:11-13 — after the fix: `tokenMatches`/`suppliedToken`/`isSameOrigin`/`hasJsonContentType`/`withinRegisterRoots` and the auth block in `startServer` in the same file, `isLoopbackHost` and the bind checks in `src/cli.ts`, and `--allow-remote` + `SHIPCHECK_TOKEN` in `docker-compose.yml`, `Dockerfile` and `README.md`
 Category: Access Control / Insecure Design (OWASP A01, A04)
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   if (pathname === '/api/projects' && method === 'POST') {
     const body = (await readBody(req)) as { path?: string };
@@ -303,22 +304,28 @@ Why it matters: three primitives, none authenticated:
   3. **Policy tampering (the worst one)** — an attacker who can reach the port can append ignore rules to a real project's config, permanently suppressing findings for a rule+path pair. That defeats the product's core promise, and the audit trail says `author: "dashboard"`.
   Default host is `127.0.0.1`, which is the only thing limiting this. `docker-compose.yml` publishes `${SHIPCHECK_PORT}:4173` with `SHIPCHECK_HOST=0.0.0.0`, so the documented self-hosted path is network-reachable with no credential at all. The `README`/CLI output claim "local only — no telemetry" (`src/cli.ts:479`), which is true for telemetry and irrelevant to access.
 Suggested fix: (a) refuse non-loopback binds unless `--allow-remote` is passed explicitly, and print the effective bind + a warning; (b) for the Docker path, require a shared secret (`SHIPCHECK_TOKEN`) checked with `crypto.timingSafeEqual` on every `/api/*` request except `/api/health`; (c) constrain `POST /api/projects` to paths under the configured `--register` roots (`realpath` containment check, the same pattern already used correctly in `serveStatic` at `:88`).
+
+Fix applied: all three suggestions, because each closes a different primitive. (a) `serveCommand` refuses any non-loopback `--host` unless `--allow-remote` is passed, and then refuses again unless `SHIPCHECK_TOKEN` is set; the startup banner prints the effective `host:port` and whether a token is required. (b) `startServer` takes an optional token and, when set, requires it on every route except `/api/health`, including static files: `Authorization: Bearer <token>`, `X-Shipcheck-Token`, `?token=`, or the `shipcheck_token` cookie. Comparison goes through `timingSafeEqual` with a length check. A browser that opens `/?token=<secret>` is redirected without the query string and given an `HttpOnly; SameSite=Strict` cookie, so the existing dashboard JavaScript needed no changes and the token does not stay in the address bar. (c) `POST /api/projects` `realpath`s the requested directory and only accepts it when it is one of the server's registration roots (its target directory plus the `--register` children), answering `403` otherwise. `docker-compose.yml` and the image's default `CMD` pass `--allow-remote`, and compose/README require `SHIPCHECK_TOKEN`. Verified: `serve --host 0.0.0.0` exits 2 naming `--allow-remote`; adding it without a token exits 2 naming the variable; a token server answers `200` with the token and `401` without it or with a wrong one, while `/api/health` stays `200`; a POST for `/tmp` from a server rooted at the fixture returns `403` and the fixture's own path returns `201`. Residual, stated deliberately: on loopback the token is optional, so a local browser session behaves exactly as before.
 ```
 
 ```
-[High] State-changing endpoints accept simple cross-site requests (verified)
-File: src/server/server.ts:58-73 (`readBody`), 154, 219, 263
+[High] State-changing endpoints accept simple cross-site requests (verified; fixed after this review)
+File: src/server/server.ts:58-73 (`readBody`), 154, 219, 263 — after the fix: `isSameOrigin`/`hasJsonContentType` and the mutation guard in `startServer` in the same file
 Category: CSRF / Insecure Design (OWASP A01)
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `readBody` parses JSON regardless of `Content-Type`; no `Origin`, `Referer`, `Sec-Fetch-Site` or `Host` check exists anywhere in the file.
 Verification: `POST /api/projects` with `Content-Type: text/plain` and body `{"path":"/tmp/sc-probe-proj-…"}` returned **201** and registered + scanned the directory.
 Why it matters: `text/plain` is a CORS-simple request, so no preflight is sent and `fetch(..., {mode:'no-cors', headers:{'content-type':'text/plain'}, body:'{"path":"/home/user/src/app"}'})` from any website the operator visits will reach `http://127.0.0.1:4173`. The attacker cannot read the response, but the side effects are the point: rescan storms, `SECURITY.md` churn in random directories, and — via `/api/scans/:id/findings/:id/ignore` — ignore rules written into a project's committed config with `author: "dashboard"`. Combined with P6-6 (no CSP / no frame protection) the ignore form is also clickjackable.
 Suggested fix: require `content-type: application/json` (reject 415 otherwise) and verify `Origin`/`Sec-Fetch-Site` is same-origin (or absent for non-browser clients) on all non-GET routes. Both checks together are ~10 lines.
+
+Fix applied: every non-GET `/api/*` route now requires `Origin` to be absent or to name this dashboard (`403` otherwise), and every `POST` additionally requires `content-type: application/json` (`415` otherwise). `application/json` is not a CORS-simple type, so a cross-origin form or `fetch(..., {mode:'no-cors'})` cannot reach the handler without a preflight the server never grants. `DELETE` has no body and is covered by the Origin check alone. The dashboard already used `api()` which sets the JSON content-type on every call, so no client change was needed. Verified against a running token server: the original probe (`text/plain` + `{"path":…}`) now returns `415`, a JSON POST with `Origin: http://evil.example` returns `403`, and the same POST with no Origin (curl, tests) or the dashboard's own origin returns `201`. Residual: `Sec-Fetch-Site` is not inspected; `Origin` is the header browsers actually send, and absent-Origin clients are intentionally allowed so CLI and test clients keep working.
 ```
 
 ```
-[Medium] N+1 queries and a non-atomic multi-write in the store
-File: src/store/db.ts:104-127 (`listProjects`), 58-88 (`recordScan`)
+[Medium] N+1 queries and a non-atomic multi-write in the store (fixed after this review)
+File: src/store/db.ts:104-127 (`listProjects`), 58-88 (`recordScan`) — after the fix: `PROJECT_SUMMARIES`, `toProjectSummary` and the `BEGIN IMMEDIATE`/`COMMIT` block in the same file
 Category: Persistence
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   const latest = store.db.prepare('SELECT id, ... FROM scans WHERE project_id = ? ORDER BY started_at DESC LIMIT 1').get(project.id)   // per project
   const count  = store.db.prepare('SELECT COUNT(*) AS n FROM scans WHERE project_id = ?').get(project.id)                              // per project
@@ -327,15 +334,20 @@ Evidence:
   store.db.prepare('INSERT OR REPLACE INTO scans ...').run(...);
 Why it matters: `/api/projects` is called every 30 s by every open dashboard tab (`web/app.js:589-591`) and issues `1 + 2N` queries with no indexes beyond `scans_by_project`; for a self-hosted instance with 200 registered repos that is 401 synchronous SQLite queries per poll per tab, on the event loop (see P2-2). The two writes in `recordScan` are not wrapped in a transaction, so a crash between them leaves a project row with `updated_at` set but no corresponding scan — the dashboard then shows "never scanned" for a project that was scanned.
 Suggested fix: single query with a correlated subquery or a `LEFT JOIN LATERAL`-style aggregate; wrap `recordScan` in `BEGIN IMMEDIATE … COMMIT` (node:sqlite supports `db.exec('BEGIN')`).
+
+Fix applied: `listProjects` is one statement — a `LEFT JOIN` onto the project's newest scan (correlated subquery on `scans_by_project`) that also counts its scans, so a never-scanned project keeps the old null/zero summary. The columns are aliased so the existing `readText`/`readInteger`/`readVerdictStatus` readers still do the shape checking. Measured with `store.db.prepare` instrumented: three registered projects need **1** prepare instead of the old `1 + 2N` (7), i.e. the poll is O(1) statements rather than O(N). `recordScan` now runs both writes inside `BEGIN IMMEDIATE … COMMIT`, with `ROLLBACK` on any failure, so a crash can no longer leave a project row with `updated_at` set and no scan behind it. The dashboard test still reads the same summaries, including `blocking`, `score` and `scans`.
 ```
 
 ```
-[Low] No signal handling: the SQLite handle is never closed cleanly
-File: src/cli.ts:481-483 (`serveCommand` awaits a never-resolving promise)
+[Low] No signal handling: the SQLite handle is never closed cleanly (fixed after this review)
+File: src/cli.ts:481-483 (`serveCommand` awaits a never-resolving promise) — after the fix: the `shutdown` handler at the end of `serveCommand`
 Category: Resource cleanup
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `await new Promise(() => { /* keep the server process alive until SIGINT */ });`
 Why it matters: on `SIGINT`/`SIGTERM` the process dies with the DB in WAL mode and open prepared statements. SQLite is crash-safe, so this is not corruption — but `shipcheck.db-wal`/`-shm` are left behind (as they are in this repo's own `.shipcheck/`) and Docker stop semantics give you no chance to flush.
 Suggested fix: `process.once('SIGTERM', () => { server.close(); store.db.close(); process.exit(0); })` alongside the existing `close()` helper.
+
+Fix applied: `serveCommand` installs one idempotent `shutdown` for `SIGINT` and `SIGTERM`. It closes the listener through the existing `close()` helper (forcing `server.closeAllConnections()` so an idle keep-alive poll cannot hold the process open), closes the SQLite handle, then exits 0; a close failure is reported without masking the exit. Verified: `SIGTERM` to a serving process logs `SIGTERM received — closing dashboard` and exits 0, and the data directory contains `shipcheck.db` with no `-wal`/`-shm` left behind. The `await new Promise(() => {})` stays — something has to keep the process alive — but it is now a signal-woken wait rather than a crash exit.
 ```
 
 ### Phase 5 — Error Handling & Resilience
@@ -385,13 +397,13 @@ Suggested fix: capture and print the reason, still non-fatal.
 
 | Category | Verdict |
 |---|---|
-| A01 Broken access control | **Findings** — P4-1 (no auth, arbitrary path), P4-2 (CSRF), P6-6 (clickjacking) |
+| A01 Broken access control | **Finding** — P6-6 (clickjacking). P4-1 (no auth, arbitrary path) and P4-2 (CSRF) are fixed after this review |
 | A02 Cryptographic failures | **Finding** — P6-9 (artifacts at rest). No weak crypto in app code: `sha256` for fingerprints, `sha1` only for non-security ids |
 | A03 Injection | **Clean for own code** — all SQL is prepared (`src/store/db.ts`), all subprocesses use `execFileSync`/`spawn` with argument arrays and no `shell: true` (verified across `src/`). The one injection-class defect is P6-3 (code injection via proofs) |
-| A04 Insecure design | **Findings** — P4-1, P6-4 (proven semantics), P6-7 (`minSeverity` false SHIP), no rate limiting on `/api/projects` or ignore endpoints |
+| A04 Insecure design | **Findings** — P6-4 (proven semantics), P6-7 (`minSeverity` false SHIP), no rate limiting on `/api/projects` or ignore endpoints; P4-1 fixed |
 | A05 Security misconfiguration | **Finding** — P6-6 (no CSP/X-Frame-Options/nosniff); P5-1 (verbose 500) |
 | A06 Vulnerable components | **Finding** — P8-4 (own deps are installed with `--no-audit` and never scanned in CI) |
-| A07 Auth failures | **Not applicable / vacuous** — there is no authentication at all, which is the P4-1 finding |
+| A07 Auth failures | **Implemented where it matters** — a shared token guards every route except `/api/health` whenever `SHIPCHECK_TOKEN` is set, and is mandatory for any non-loopback bind (P4-1, fixed) |
 | A08 Data/software integrity | **Finding (low)** — `dist/` is committed; CI verifies freshness (`shipcheck.yml:36-37`) which is a reasonable control. `SHA-256` integrity present in `package-lock.json` for all 4 entries |
 | A09 Logging & monitoring | **Finding (low)** — no structured logging; auth/validation failures do not exist to be logged; P5-2 swallows dashboard write failures |
 | A10 SSRF | **Finding** — P6-5 |
@@ -469,12 +481,12 @@ Verdicts for the rest of 6.2: **no hardcoded keys** (checked: `src/` contains no
 
 **6.3 Security protocols**
 
-- **TLS termination:** not configured here — the dashboard serves plain HTTP, which is correct for a loopback tool but is also the transport in the published Docker image. Not a finding by itself; it becomes one only in combination with P4-1.
+- **TLS termination:** not configured here — the dashboard serves plain HTTP, which is correct for a loopback tool but is also the transport in the published Docker image. Not a finding by itself; it became one only in combination with P4-1, which is fixed. A token-guarded plain-HTTP exposure is now the deployer's choice, and TLS remains theirs to terminate.
 - **mTLS / service-to-service auth:** not applicable — no internal service calls. **Checked, none claimed and none implemented**; there is no "looks secure, isn't" mismatch to report.
 - **Webhook/callback verification:** not applicable (no inbound webhooks). `scripts/pr-comment.mjs` is outbound only, and correctly treats comment failures as warnings rather than build failures.
 - **`safe.directory=*`:** `src/util.ts:369-378` and the `git log` argument array in `src/scan/secrets.ts` (file-level) disable git's ownership check for every scanned repo. The rationale is documented (mounted checkouts owned by another uid) and the history scan passes `--no-textconv --no-ext-diff --no-commit-header`, so the dangerous drivers are not executed. **Low:** the flag is global rather than scoped, so any future code path that runs a repo-configured command inherits the weakened check. Prefer passing `-c safe.directory=<resolved root>` per invocation.
 
-**Cannot be completed from this codebase (stated explicitly):** WAF/reverse-proxy policy, KMS key policy, network topology/segmentation, and host hardening. If a deployment puts an authenticating reverse proxy in front of port 4173, P4-1/P4-2 drop to Medium/High respectively and the ignore-policy tampering path becomes the primary risk. I would revise those two severities if such a proxy is the documented deployment.
+**Cannot be completed from this codebase (stated explicitly):** WAF/reverse-proxy policy, KMS key policy, network topology/segmentation, and host hardening. If a deployment puts an authenticating reverse proxy in front of port 4173, P4-1/P4-2 would drop to Medium/High respectively. The built-in token makes that proxy optional for access control, not unnecessary; both findings are fixed as of this note.
 
 ### Phase 7 — Testing & Verifiability
 
@@ -580,15 +592,15 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low) and all four P3 findings (three Medium, one Low) are fixed in the commits that add this note, so the current open posture is **1 Critical, 2 High, 8 Medium, 10 Low — 21 of 34 open**.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low) and all four P4 findings (one Critical, one High, one Medium, one Low) are fixed in the commits that add this note, so the current open posture is **0 Critical, 1 High, 7 Medium, 9 Low — 17 of 34 open**.
 
-Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). One of those three — availability — is now closed.
+Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). Two of those three — availability (P2-1) and the unauthenticated dashboard (P4-1/P4-2) — are now closed; the remaining High is the `proven` label (P6-4).
 
 ## 6. Top 5 Priority Fixes
 
 | # | Fix | Effort | Why ranked here |
 |---|---|---|---|
-| 1 | **Authenticate and constrain the dashboard API** — loopback-only by default, shared-token check on `/api/*`, `realpath` containment on `POST /api/projects`, JSON content-type + Origin check on mutations (P4-1, P4-2, P6-6) | **M** | Blast radius is the whole host filesystem plus the ability to rewrite a project's policy file. Likelihood is “always” in the documented Docker deployment. This is the only finding where an attacker can make the security gate lie *permanently and quietly*. |
+| 1 | **Authenticate and constrain the dashboard API** — P4-1/P4-2 **done**: loopback by default, `SHIPCHECK_TOKEN` mandatory for any non-loopback bind and checked on every route except `/api/health`, `realpath` containment on `POST /api/projects`, JSON content-type + Origin check on mutations. Remaining: P6-6 (security headers) | **M** | Blast radius is the whole host filesystem plus the ability to rewrite a project's policy file. Likelihood is “always” in the documented Docker deployment. This is the only finding where an attacker can make the security gate lie *permanently and quietly*. |
 | 2 | **Make the server crash-proof and the verdict fail-closed** — P2-1 **done** (URL parsing moved inside the `try`, `clientError` handler, caught handler promise) and P2-2 **done** (async proof children, serialised scans). Remaining: compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P3) | **S** | Both are small diffs with enormous downside. The one-request DoS was trivially reproducible and is now closed; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
 | 3 | **Stop executing repo-derived code with the CI environment** — scrub `env` for the proof child, run proofs in a child with a bounded env, or gate proofs off by default for untrusted sources; remove the “safe to run, imports nothing” claim in `src/prove.ts:13` (P6-3) | **M** | Requires a malicious repository, which is precisely the input a PR security gate accepts. `vm` is documented as not a security boundary and `env: {...process.env}` hands the child every secret the runner holds. Blast radius is CI credentials; likelihood is low but the class of attacker is exactly the one being scanned for. |
 | 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** — P3-2/P3-3 **done** (artifact validation, config problems now named on stderr). Remaining: P6-4 | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
@@ -640,6 +652,15 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Malformed `Host` (after fix) | same probe, plus a malformed header line | `400 Bad Request` for both; `/api/health` and `/api/projects` return `200`; process alive, exit 0 |
 | Crash-fix build | `tsc -p tsconfig.json --noEmit`, `npm run build`, `npm test` | typecheck exit 0; build exit 0; 13/13 tests pass |
 | CSRF-simple POST | `POST /api/projects`, `content-type: text/plain` | 201, directory registered and scanned |
+| Dashboard auth (after fix) | token server: no token / wrong token / Bearer / `/api/health` | 401, 401, 200, 200 |
+| Dashboard bootstrap (after fix) | `GET /?token=…`, then a request carrying the returned cookie | 302 with `Set-Cookie: shipcheck_token=…; HttpOnly; SameSite=Strict`; cookie returns 200 |
+| Remote bind refusal (after fix) | `serve --host 0.0.0.0`, then the same with `--allow-remote` and no token | exit 2 naming `--allow-remote`, exit 2 naming `SHIPCHECK_TOKEN` |
+| CSRF after fix | `text/plain` POST, then JSON POST with `Origin: http://evil.example` | 415, 403 |
+| Register-root containment (after fix) | JSON POST for `/tmp` outside the served root, then the root itself | 403, 201 |
+| Query count | `listProjects` over 3 projects with `prepare` instrumented | 1 statement (was `1 + 2N` = 7) |
+| Signal shutdown (after fix) | `SIGTERM` to a serving process | exit 0, shutdown logged, data dir holds `shipcheck.db` with no `-wal`/`-shm` |
+| Test suite (after Phase 4) | `npm test` | 16 tests, 16 pass (~5.8 s) — auth/CSRF/containment regression test added |
+| Boolean flags | `serve --help --rescan`, `serve --host 0.0.0.0 --allow-remote` | both parse; neither is treated as a value flag |
 | `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |
 
 Not checked / out of scope: WAF and reverse-proxy behaviour, KMS policy, host and network hardening, OSV service availability, and the accuracy of the 14 secret regexes against live provider formats (deliberately not tested against providers).

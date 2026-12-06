@@ -319,6 +319,67 @@ test('dashboard API serves projects, findings and the static app', async () => {
   }
 });
 
+test('dashboard mutations need the token, JSON and a registered root', async () => {
+  const root = await copyFixture();
+  const result = await scan(root, { writeReport: false });
+
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-db-'));
+  const store = openStore(dataDir);
+  recordScan(store, result);
+
+  // Assembled at runtime so this file never contains a literal a scanner flags.
+  const token = ['p4', 'shared', 'secret', '0123456789'].join('-');
+  const running = await startServer({ store, host: '127.0.0.1', port: 0, token, registerRoots: [root] });
+  const url = running.url;
+  const auth = { authorization: `Bearer ${token}` };
+  try {
+    // The health probe stays open so the container HEALTHCHECK keeps working.
+    assert.equal((await fetch(`${url}/api/health`)).status, 200);
+    assert.equal((await fetch(`${url}/api/projects`)).status, 401);
+    assert.equal((await fetch(`${url}/api/projects`, { headers: auth })).status, 200);
+
+    // A browser lands once with the token and keeps an HttpOnly cookie after.
+    const bootstrap = await fetch(`${url}/?token=${encodeURIComponent(token)}`, { redirect: 'manual' });
+    assert.equal(bootstrap.status, 302);
+    const cookie = (bootstrap.headers.get('set-cookie') ?? '').split(';')[0]!;
+    assert.match(cookie, /^shipcheck_token=/);
+    assert.equal((await fetch(`${url}/api/projects`, { headers: { cookie } })).status, 200);
+
+    // text/plain is a CORS-simple request, so it used to skip the preflight.
+    const simple = await fetch(`${url}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain', ...auth },
+      body: JSON.stringify({ path: root }),
+    });
+    assert.equal(simple.status, 415);
+
+    const crossSite = await fetch(`${url}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'http://evil.example', ...auth },
+      body: JSON.stringify({ path: root }),
+    });
+    assert.equal(crossSite.status, 403);
+
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-outside-'));
+    const escaped = await fetch(`${url}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...auth },
+      body: JSON.stringify({ path: outside }),
+    });
+    assert.equal(escaped.status, 403);
+
+    const accepted = await fetch(`${url}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...auth },
+      body: JSON.stringify({ path: root }),
+    });
+    assert.equal(accepted.status, 201);
+  } finally {
+    await running.close();
+    store.db.close();
+  }
+});
+
 /* ------------------------------------------------------- git history */
 
 function runGit(root: string, args: string[]): string {

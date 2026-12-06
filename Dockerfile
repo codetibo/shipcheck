@@ -42,4 +42,4 @@ HEALTHCHECK --interval=30s --timeout=4s --start-period=10s \
   CMD wget -qO- http://127.0.0.1:4173/api/health >/dev/null || exit 1
 
 ENTRYPOINT ["docker-entrypoint.sh", "node", "dist/src/cli.js"]
-CMD ["serve", "--host", "0.0.0.0", "--data-dir", "/data", "--register", "/repos"]
+CMD ["serve", "--host", "0.0.0.0", "--allow-remote", "--data-dir", "/data", "--register", "/repos"]

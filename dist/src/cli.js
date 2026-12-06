@@ -77,9 +77,14 @@ function printHelp() {
   ${color.bold('Serve options')}
     --port <n>          default 4173
     --host <addr>       default 127.0.0.1 (use 0.0.0.0 in Docker)
+    --allow-remote      allow a non-loopback --host (requires SHIPCHECK_TOKEN)
     --data-dir <dir>    default <repo>/.shipcheck (or SHIPCHECK_DATA_DIR)
     --register <dir>    register a project (or every project in a folder)
     --rescan            rescan registered projects on startup
+
+  ${color.bold('Serve auth')}
+    SHIPCHECK_TOKEN=<secret>   required for every route except /api/health,
+                               and mandatory for a non-loopback bind
 
   ${color.bold('Exit codes')}
     0 SHIP    1 NOT YET    2 error / bad usage
@@ -373,6 +378,11 @@ async function looksLikeProjectDir(dir) {
     }
     return false;
 }
+const LOOPBACK_HOSTS = new Set(['localhost', '::1', '[::1]']);
+function isLoopbackHost(host) {
+    const value = host.trim().toLowerCase();
+    return LOOPBACK_HOSTS.has(value) || /^127(\.\d{1,3}){3}$/.test(value);
+}
 async function serveCommand(target, flags, explicitTarget) {
     const host = String(flags.host ?? process.env.SHIPCHECK_HOST ?? '127.0.0.1');
     const rawPort = flags.port ?? envPort('SHIPCHECK_PORT') ?? 4173;
@@ -381,6 +391,19 @@ async function serveCommand(target, flags, explicitTarget) {
     // surfaced later as an unrelated listen failure.
     if (!Number.isInteger(port) || port < 0 || port > 65535) {
         console.error(`${color.red('✗')} --port must be an integer between 0 and 65535, got ${JSON.stringify(rawPort)}`);
+        return 2;
+    }
+    // Exposing the dashboard beyond this host is a deliberate act: it serves scan
+    // results and can write ignore rules into every registered project. A
+    // non-loopback bind needs both an explicit flag and a shared secret.
+    const remote = !isLoopbackHost(host);
+    if (remote && !flags['allow-remote']) {
+        console.error(`${color.red('✗')} --host ${host} is not loopback; pass --allow-remote to expose the dashboard`);
+        return 2;
+    }
+    const token = (process.env.SHIPCHECK_TOKEN ?? '').trim() || undefined;
+    if (remote && token === undefined) {
+        console.error(`${color.red('✗')} refusing to bind ${host} without SHIPCHECK_TOKEN — set a shared secret or use --host 127.0.0.1`);
         return 2;
     }
     const dataDir = flags['data-dir']
@@ -423,14 +446,46 @@ async function serveCommand(target, flags, explicitTarget) {
             console.error(color.yellow(`  could not register ${root}: ${error instanceof Error ? error.message : String(error)}`));
         }
     }
-    const { url } = await startServer({ store, host, port });
+    const running = await startServer({ store, host, port, token, registerRoots: [...roots] });
     console.log('');
-    console.log(`  ${color.bgGreen(' shipcheck ')} ${color.bold('dashboard')}  ${color.cyan(url)}`);
+    console.log(`  ${color.bgGreen(' shipcheck ')} ${color.bold('dashboard')}  ${color.cyan(running.url)}`);
+    console.log(color.gray(`  bind ${host}:${port} · ${token === undefined ? 'no token (loopback only)' : 'token required'}`));
     console.log(color.gray(`  data ${dataDir}`));
-    console.log(color.gray('  local only — no telemetry, no outbound calls except OSV when scanning'));
+    console.log(color.gray('  no telemetry, no outbound calls except OSV when scanning'));
     console.log('');
+    // Close the listener and the SQLite handle on the way out. Without this the
+    // process dies mid-request with WAL files and prepared statements open.
+    let shuttingDown = false;
+    const shutdown = async (signal) => {
+        if (shuttingDown)
+            return;
+        shuttingDown = true;
+        console.log('');
+        console.log(color.gray(`  ${signal} received — closing dashboard`));
+        try {
+            const closed = running.close();
+            running.server.closeAllConnections();
+            await closed;
+        }
+        catch (error) {
+            console.error(color.yellow(`  could not close the listener: ${error instanceof Error ? error.message : String(error)}`));
+        }
+        try {
+            store.db.close();
+        }
+        catch (error) {
+            console.error(color.yellow(`  could not close the database: ${error instanceof Error ? error.message : String(error)}`));
+        }
+        process.exit(0);
+    };
+    process.once('SIGINT', () => {
+        void shutdown('SIGINT');
+    });
+    process.once('SIGTERM', () => {
+        void shutdown('SIGTERM');
+    });
     await new Promise(() => {
-        /* keep the server process alive until SIGINT */
+        /* keep the server process alive until a signal arrives */
     });
     return 0;
 }

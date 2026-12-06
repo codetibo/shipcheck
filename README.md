@@ -207,9 +207,15 @@ npx shipcheck serve --port 4173
 - rescan button per project
 
 It binds to `127.0.0.1` by default and stores data in SQLite
-(`node:sqlite`, no extra services). There is **no authentication**: it is a
-local operator console. In Docker it binds `0.0.0.0` so the port mapping works —
-put it behind your own auth/reverse proxy if you expose it beyond your machine.
+(`node:sqlite`, no extra services). A non-loopback bind requires both
+`--allow-remote` and a shared secret in `SHIPCHECK_TOKEN`; with a token set,
+every route except `/api/health` needs it as `Authorization: Bearer <token>`,
+`X-Shipcheck-Token: <token>`, `?token=<token>`, or the `HttpOnly` cookie the
+first `?token=` visit sets. Mutating routes also require
+`content-type: application/json` and a same-origin `Origin`, and
+`POST /api/projects` only accepts paths under the directories the server was
+started with (`--register`, or its target directory). On loopback the token is
+optional, which is the plain local console.
 
 ---
 
@@ -225,11 +231,12 @@ services:
       - /path/to/your/repos:/repos
     environment:
       SHIPCHECK_DATA_DIR: /data
+      SHIPCHECK_TOKEN: ${SHIPCHECK_TOKEN:?set a shared dashboard secret}
 ```
 
 ```bash
-docker compose up -d --build
-# dashboard: http://localhost:4173
+SHIPCHECK_TOKEN=$(openssl rand -hex 24) docker compose up -d --build
+# dashboard: http://localhost:4173/?token=<that token>
 # scan one project:
 docker compose run --rm shipcheck scan /repos/api
 ```
@@ -239,7 +246,9 @@ all capabilities dropped and `no-new-privileges`. `/data` is the only writable
 state; `/repos` must be writable because scans write `SECURITY.md` into projects.
 
 Environment variables: `SHIPCHECK_DATA_DIR`, `SHIPCHECK_HOST`,
-`SHIPCHECK_PORT`, `SHIPCHECK_OFFLINE=1`, `SHIPCHECK_DEBUG=1`.
+`SHIPCHECK_PORT`, `SHIPCHECK_TOKEN`, `SHIPCHECK_OFFLINE=1`, `SHIPCHECK_DEBUG=1`.
+The image starts with `--allow-remote`, so `SHIPCHECK_TOKEN` is mandatory in
+Docker and `docker run` refuses to start without it.
 
 ---
 
@@ -332,7 +341,7 @@ shipcheck serve [dir]         dashboard
 Scan flags: `--json --offline --no-sca --no-sast --no-secrets --no-iac
 --no-prove --no-history --no-report --update-baseline --no-baseline --quiet -C <dir>`.
 
-Serve flags: `--port --host --data-dir --register <dir> --rescan`.
+Serve flags: `--port --host --allow-remote --data-dir --register <dir> --rescan`.
 
 Exit codes: `0` SHIP, `1` NOT YET, `2` error.
 

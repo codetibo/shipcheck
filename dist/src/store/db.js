@@ -36,14 +36,30 @@ export function openStore(dataDir) {
 }
 export function recordScan(store, result) {
     const id = projectId(result.project.path);
-    store.db
-        .prepare(`INSERT INTO projects (id, name, path, updated_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET name = excluded.name, path = excluded.path, updated_at = excluded.updated_at`)
-        .run(id, result.project.name, result.project.path, result.finishedAt);
-    store.db
-        .prepare(`INSERT OR REPLACE INTO scans (id, project_id, started_at, finished_at, status, blocking, total, score, duration_ms, report)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(result.id, id, result.startedAt, result.finishedAt, result.verdict.status, result.verdict.blockingCount, result.verdict.counts.total, result.verdict.score, result.durationMs, JSON.stringify(result));
+    // Both rows or neither. A crash between the two writes used to leave a project
+    // whose updated_at preceded any scan behind it, which the dashboard renders as
+    // "never scanned".
+    store.db.exec('BEGIN IMMEDIATE');
+    try {
+        store.db
+            .prepare(`INSERT INTO projects (id, name, path, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, path = excluded.path, updated_at = excluded.updated_at`)
+            .run(id, result.project.name, result.project.path, result.finishedAt);
+        store.db
+            .prepare(`INSERT OR REPLACE INTO scans (id, project_id, started_at, finished_at, status, blocking, total, score, duration_ms, report)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .run(result.id, id, result.startedAt, result.finishedAt, result.verdict.status, result.verdict.blockingCount, result.verdict.counts.total, result.verdict.score, result.durationMs, JSON.stringify(result));
+        store.db.exec('COMMIT');
+    }
+    catch (error) {
+        try {
+            store.db.exec('ROLLBACK');
+        }
+        catch {
+            /* the transaction is already gone; the original error is the useful one */
+        }
+        throw error;
+    }
 }
 function asRow(value, table) {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -74,14 +90,6 @@ function readVerdictStatus(row, column, table) {
     }
     return value;
 }
-function toProject(row) {
-    return {
-        id: asProjectId(readText(row, 'id', 'projects')),
-        name: readText(row, 'name', 'projects'),
-        path: readText(row, 'path', 'projects'),
-        updated_at: readText(row, 'updated_at', 'projects'),
-    };
-}
 function toScanSummary(row) {
     return {
         id: asScanId(readText(row, 'id', 'scans')),
@@ -105,30 +113,55 @@ function parseReport(text) {
         throw new Error(`stored scan report is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
     }
 }
+/**
+ * One statement for the whole list. The dashboard polls this every 30 s per
+ * open tab, and the previous `1 + 2N` queries ran synchronously on the event
+ * loop. The scan columns are NULL for a project that has never been scanned.
+ */
+const PROJECT_SUMMARIES = `
+SELECT
+  p.id AS project_id,
+  p.name AS project_name,
+  p.path AS project_path,
+  s.id AS id,
+  s.started_at AS started_at,
+  s.finished_at AS finished_at,
+  s.status AS status,
+  s.blocking AS blocking,
+  s.total AS total,
+  s.score AS score,
+  s.duration_ms AS duration_ms,
+  (SELECT COUNT(*) FROM scans counted WHERE counted.project_id = p.id) AS scan_count
+FROM projects p
+LEFT JOIN scans s ON s.id = (
+  SELECT latest.id FROM scans latest WHERE latest.project_id = p.id ORDER BY latest.started_at DESC LIMIT 1
+)
+ORDER BY p.updated_at DESC
+`;
+function toProjectSummary(row) {
+    const id = asProjectId(readText(row, 'project_id', 'projects'));
+    const name = readText(row, 'project_name', 'projects');
+    const projectPath = readText(row, 'project_path', 'projects');
+    const scans = readInteger(row, 'scan_count', 'scans');
+    const hasScan = row.id !== null && row.id !== undefined;
+    const latest = hasScan ? toScanSummary(row) : null;
+    return {
+        id,
+        name,
+        path: projectPath,
+        updatedAt: latest?.finished_at ?? null,
+        scans,
+        verdict: latest?.status ?? null,
+        blocking: latest?.blocking ?? 0,
+        total: latest?.total ?? 0,
+        score: latest?.score ?? null,
+    };
+}
 export function listProjects(store) {
-    const projects = store.db
-        .prepare('SELECT * FROM projects ORDER BY updated_at DESC')
+    return store.db
+        .prepare(PROJECT_SUMMARIES)
         .all()
-        .map((row) => toProject(asRow(row, 'projects')));
-    const latestStatement = store.db.prepare('SELECT id, started_at, finished_at, status, blocking, total, score, duration_ms FROM scans WHERE project_id = ? ORDER BY started_at DESC LIMIT 1');
-    const countStatement = store.db.prepare('SELECT COUNT(*) AS n FROM scans WHERE project_id = ?');
-    return projects.map((project) => {
-        const latestRow = latestStatement.get(project.id);
-        const latest = latestRow === undefined ? null : toScanSummary(asRow(latestRow, 'scans'));
-        const countRow = countStatement.get(project.id);
-        const scans = countRow === undefined ? 0 : readInteger(asRow(countRow, 'scans'), 'n', 'scans');
-        return {
-            id: project.id,
-            name: project.name,
-            path: project.path,
-            updatedAt: latest?.finished_at ?? null,
-            scans,
-            verdict: latest?.status ?? null,
-            blocking: latest?.blocking ?? 0,
-            total: latest?.total ?? 0,
-            score: latest?.score ?? null,
-        };
-    });
+        .map((row) => toProjectSummary(asRow(row, 'projects')));
 }
 export function getProject(store, id) {
     const project = listProjects(store).find((p) => p.id === id);

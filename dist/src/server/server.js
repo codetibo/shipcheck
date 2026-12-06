@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { getProject, getScan, listProjects, recordScan, dashboardSummary, } from
 import { envFlag, isJsonObject } from '../util.js';
 import { asFindingId, asProjectId, asScanId } from '../types.js';
 import { pathExists } from '../util.js';
+const TOKEN_COOKIE = 'shipcheck_token';
 const CONTENT_TYPES = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'text/javascript; charset=utf-8',
@@ -80,6 +82,82 @@ async function readJsonObjectBody(req) {
     const body = await readBody(req);
     return isJsonObject(body) ? body : null;
 }
+/**
+ * Constant-time token comparison. Length is the only thing that leaks, and a
+ * length mismatch is not a secret worth keeping.
+ */
+function tokenMatches(expected, provided) {
+    if (provided === null || provided.length === 0)
+        return false;
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(provided, 'utf8');
+    return a.length === b.length && timingSafeEqual(a, b);
+}
+/** Header, then query, then the cookie a browser got from `?token=`. */
+function suppliedToken(req, url) {
+    const header = req.headers['x-shipcheck-token'];
+    if (typeof header === 'string' && header.length > 0)
+        return header;
+    const authorization = req.headers.authorization;
+    if (typeof authorization === 'string' && authorization.startsWith('Bearer ')) {
+        return authorization.slice('Bearer '.length);
+    }
+    const query = url.searchParams.get('token');
+    if (query !== null && query.length > 0)
+        return query;
+    for (const part of (req.headers.cookie ?? '').split(';')) {
+        const separator = part.indexOf('=');
+        if (separator < 0)
+            continue;
+        if (part.slice(0, separator).trim() !== TOKEN_COOKIE)
+            continue;
+        return decodeURIComponent(part.slice(separator + 1).trim());
+    }
+    return null;
+}
+/**
+ * A browser sends `Origin` on cross-site writes. Non-browser clients (curl,
+ * scripts, the test suite) send none, and an absent header is allowed; a
+ * present one must name this dashboard.
+ */
+function isSameOrigin(req) {
+    const origin = req.headers.origin;
+    if (origin === undefined)
+        return true;
+    try {
+        return new URL(origin).host === (req.headers.host ?? '');
+    }
+    catch {
+        return false;
+    }
+}
+/** `application/json` is not a CORS-simple content-type, so requiring it forces
+ * a preflight for any cross-origin caller. */
+function hasJsonContentType(req) {
+    const type = req.headers['content-type'];
+    if (typeof type !== 'string')
+        return false;
+    return type.split(';')[0].trim().toLowerCase() === 'application/json';
+}
+/**
+ * Resolve both sides before comparing, so `..` and symlinks cannot escape a
+ * registration root.
+ */
+async function withinRegisterRoots(candidate, roots) {
+    if (roots.length === 0)
+        return false;
+    const resolved = await fs.realpath(candidate).catch(() => null);
+    if (resolved === null)
+        return false;
+    for (const root of roots) {
+        const realRoot = await fs.realpath(root).catch(() => null);
+        if (realRoot === null)
+            continue;
+        if (resolved === realRoot || resolved.startsWith(realRoot + path.sep))
+            return true;
+    }
+    return false;
+}
 async function scanProject(root) {
     return runScan({
         root,
@@ -138,6 +216,36 @@ export async function startServer(options) {
             }
             const pathname = url.pathname;
             const method = req.method ?? 'GET';
+            // The dashboard is an operator console, not a public service. With a token
+            // configured every route needs it except the health probe; a browser lands
+            // once with `?token=` and keeps an HttpOnly SameSite cookie, so the
+            // existing dashboard JavaScript authenticates without changes.
+            const healthProbe = pathname === '/api/health' && method === 'GET';
+            if (options.token !== undefined && !healthProbe) {
+                const queryToken = url.searchParams.get('token');
+                // Only a page request bootstraps a cookie. An API call carrying `?token=`
+                // is authenticated by `suppliedToken` below and answered directly, so a
+                // scripted client never has to follow a redirect.
+                if (queryToken !== null && !pathname.startsWith('/api/')) {
+                    if (!tokenMatches(options.token, queryToken)) {
+                        sendError(res, 401, 'unauthorized');
+                        return;
+                    }
+                    const cleared = new URL(url.href);
+                    cleared.searchParams.delete('token');
+                    res.writeHead(302, {
+                        location: `${cleared.pathname}${cleared.search}`,
+                        'set-cookie': `${TOKEN_COOKIE}=${encodeURIComponent(options.token)}; Path=/; HttpOnly; SameSite=Strict`,
+                        'cache-control': 'no-store',
+                    });
+                    res.end();
+                    return;
+                }
+                if (!tokenMatches(options.token, suppliedToken(req, url))) {
+                    sendError(res, 401, 'unauthorized');
+                    return;
+                }
+            }
             if (!pathname.startsWith('/api/')) {
                 if (method !== 'GET' && method !== 'HEAD') {
                     sendError(res, 405, 'method not allowed');
@@ -150,7 +258,19 @@ export async function startServer(options) {
                 sendError(res, 404, 'not found');
                 return;
             }
-            if (pathname === '/api/health' && method === 'GET') {
+            // Mutations must be JSON and, when a browser labels the request, same-origin:
+            // a text/plain form POST from any website used to reach these routes.
+            if (method !== 'GET' && method !== 'HEAD') {
+                if (!isSameOrigin(req)) {
+                    sendError(res, 403, 'cross-origin request refused');
+                    return;
+                }
+                if (method === 'POST' && !hasJsonContentType(req)) {
+                    sendError(res, 415, 'content-type must be application/json');
+                    return;
+                }
+            }
+            if (healthProbe) {
                 sendJson(res, 200, { ok: true, version: 1 });
                 return;
             }
@@ -177,6 +297,13 @@ export async function startServer(options) {
                 const stat = await fs.stat(projectRoot).catch(() => null);
                 if (!stat?.isDirectory()) {
                     sendError(res, 400, `not a directory: ${projectRoot}`);
+                    return;
+                }
+                // Scans read a tree and write SECURITY.md + config into it. Only the
+                // directories the server was started with are allowed, resolved through
+                // realpath so `..` and symlinks cannot walk out of them.
+                if (!(await withinRegisterRoots(projectRoot, options.registerRoots ?? []))) {
+                    sendError(res, 403, 'path is outside the registered project roots');
                     return;
                 }
                 const scan = await scanProjectQueued(projectRoot);
