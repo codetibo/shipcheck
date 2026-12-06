@@ -60,7 +60,14 @@ export interface VerdictInput {
 
 export function computeVerdict(input: VerdictInput): Verdict {
   const { findings, config, scanners } = input;
-  const visible = findings.filter((f) => severityRank[f.severity] <= severityRank[config.policy.minSeverity]);
+  // `minSeverity` is a reporting filter, not policy. A finding the operator put
+  // in `blockOn` still blocks, and a blocking finding is never hidden from the
+  // counts or the reasons that explain the verdict — otherwise
+  // `blockOn: ["critical","high","medium"]` with `minSeverity: "high"` can
+  // return SHIP while medium findings it asked to block are open.
+  const visible = findings.filter(
+    (f) => f.blocking || severityRank[f.severity] <= severityRank[config.policy.minSeverity],
+  );
   const counts: Verdict['counts'] = {
     critical: 0,
     high: 0,
@@ -75,7 +82,7 @@ export function computeVerdict(input: VerdictInput): Verdict {
     if (finding.status === 'proven') counts.proven++;
   }
 
-  const blocking = visible.filter((f) => f.blocking);
+  const blocking = findings.filter((f) => f.blocking);
   const groups = new Map<string, Finding[]>();
   for (const finding of blocking) {
     const list = groups.get(finding.ruleId) ?? [];

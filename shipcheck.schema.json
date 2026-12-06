@@ -62,7 +62,7 @@
         "minSeverity": {
           "enum": ["critical", "high", "medium", "low", "info"],
           "default": "low",
-          "description": "Hide findings below this severity from reports."
+          "description": "Hide findings below this severity from reports. A finding that blocks is always reported, whatever this is set to."
         },
         "ignore": {
           "type": "array",

@@ -1181,3 +1181,32 @@ test('config coercion keeps valid values, defaults the rest, and names each prob
   assert.match(warnings, /"policy\.ignore\[2\]" has no written reason/);
   assert.match(warnings, /"scan\.maxFiles" should be number, got string/);
 });
+
+test('minSeverity hides findings from reports without unblocking the verdict', async () => {
+  const root = await copyFixture();
+  await fs.writeFile(
+    path.join(root, 'shipcheck.config.json'),
+    JSON.stringify({
+      version: 1,
+      policy: { blockOn: ['critical', 'high', 'medium'], minSeverity: 'high' },
+    }),
+  );
+
+  const result = await scan(root, { prove: false });
+  assert.equal(result.verdict.status, 'NOT YET');
+  assert.equal(result.verdict.blockingCount, result.findings.filter((f) => f.blocking).length);
+  assert.ok(
+    result.verdict.reasons.some((reason) => reason.severity === 'medium'),
+    'a medium finding that blocks must still be explained',
+  );
+  assert.equal(result.verdict.counts.medium, 2, 'and still counted, or the report contradicts itself');
+
+  const expectedTotal = result.findings.filter(
+    (finding) => finding.blocking || finding.severity === 'critical' || finding.severity === 'high',
+  ).length;
+  assert.equal(
+    result.verdict.counts.total,
+    expectedTotal,
+    'only non-blocking findings below minSeverity stay hidden',
+  );
+});
