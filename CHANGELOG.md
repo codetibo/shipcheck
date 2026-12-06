@@ -9,6 +9,15 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 
 ## [Unreleased]
 
+### Changed
+
+- `proven` now means what it says: a generated proof harness executed and
+  reproduced the issue. A secret whose format matched (even in a git-tracked
+  file or a commit record) and a dependency whose resolved version falls in an
+  advisory's affected range are `confirmed`, with the tracking/commit and the
+  advisory as evidence. Blocking is unchanged — both statuses block — but the
+  label and the score weight no longer claim an execution that did not happen.
+
 ## [0.1.2] — 2026-12-04
 
 ### Fixed

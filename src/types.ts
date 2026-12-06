@@ -26,7 +26,12 @@ export const asProjectId = (value: string): ProjectId => value as ProjectId;
 export const asScanId = (value: string): ScanId => value as ScanId;
 export const asFindingId = (value: string): FindingId => value as FindingId;
 
-/** How much evidence backs a finding. `proven` means we executed something. */
+/**
+ * How much evidence backs a finding. `proven` is reserved for a generated
+ * proof harness that executed and reproduced the issue. Static evidence — a
+ * git-tracked format match, an advisory range hit, a config fact — is
+ * `confirmed`. Heuristics are `suspected`.
+ */
 export type FindingStatus = 'proven' | 'confirmed' | 'suspected' | 'refuted';
 
 export type Category = 'secrets' | 'sast' | 'sca' | 'iac' | 'config';

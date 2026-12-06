@@ -412,7 +412,7 @@ Fix applied: all three now keep the fallback but name the reason. `init` prints 
 | A01 Broken access control | **Finding** — P6-6 (clickjacking). P4-1 (no auth, arbitrary path) and P4-2 (CSRF) are fixed after this review |
 | A02 Cryptographic failures | **Finding** — P6-9 (artifacts at rest). No weak crypto in app code: `sha256` for fingerprints, `sha1` only for non-security ids |
 | A03 Injection | **Clean for own code** — all SQL is prepared (`src/store/db.ts`), all subprocesses use `execFileSync`/`spawn` with argument arrays and no `shell: true` (verified across `src/`). The one injection-class defect is P6-3 (code injection via proofs) |
-| A04 Insecure design | **Findings** — P6-4 (proven semantics), P6-7 (`minSeverity` false SHIP), no rate limiting on `/api/projects` or ignore endpoints; P4-1 fixed |
+| A04 Insecure design | **Findings** — P6-7 (`minSeverity` false SHIP), no rate limiting on `/api/projects` or ignore endpoints. P4-1 and P6-4 (proven semantics) are fixed after this review |
 | A05 Security misconfiguration | **Finding** — P6-6 (no CSP/X-Frame-Options/nosniff). P5-1 (verbose 500) is fixed after this review |
 | A06 Vulnerable components | **Finding** — P8-4 (own deps are installed with `--no-audit` and never scanned in CI) |
 | A07 Auth failures | **Implemented where it matters** — a shared token guards every route except `/api/health` whenever `SHIPCHECK_TOKEN` is set, and is mandatory for any non-loopback bind (P4-1, fixed) |
@@ -421,9 +421,10 @@ Fix applied: all three now keep the fallback but name the reason. `init` prints 
 | A10 SSRF | **Finding** — P6-5 |
 
 ```
-[High] The verdict claims "proven" for findings that were never executed
-File: src/scan/secrets.ts:301-306; contradicting src/types.ts:11-12
+[High] The verdict claims "proven" for findings that were never executed (fixed after this review)
+File: src/scan/secrets.ts:301-306; contradicting src/types.ts:11-12 — after the fix: the `status` in `scanSecrets` and in the git-history mapper in the same file, the advisory `status` in `src/scan/sca.ts`, and the `FindingStatus` comment in `src/types.ts`
 Category: Insecure design / Correctness (also Phase 1 boundary logic)
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   const isTracked = tracked ? tracked.has(file.path) : null;
   const status = rule.heuristic ? 'suspected' : isTracked === true ? 'proven' : 'confirmed';
@@ -431,6 +432,8 @@ Evidence:
   /** How much evidence backs a finding. `proven` means we executed something. */
 Why it matters: a regex format match in a git-tracked file is labelled `proven`. `computeVerdict` treats `proven` as the strongest class and `renderSecurity` prints "Findings marked proven have been executed". Consequence: a format-valid but fake credential (a doc sample, a `sk_live_` string in a fixture that isn't caught by the `PLACEHOLDER` denylist, a Stripe test key pasted into a README) is described to a reviewer as *executed proof*, blocks the gate at `critical`, and cannot be argued with. This is the single most damaging correctness claim in the product because it is the one that distinguishes shipcheck from `grep`.
 Suggested fix: introduce `status: 'matched'` (or keep `confirmed`) for format + tracking evidence, and reserve `proven` for `runProofs`. The git-tracking fact belongs in `evidence[]` (it is already there, `:307-330`) — it is evidence of *exposure*, not of *validity*. The README's "format-validated and `proven` when the file is tracked by git" should change with it.
+
+Fix applied: `proven` now has exactly one writer — `runProofs` (`src/prove.ts:317`), after a generated harness executed and passed. The secrets scanner labels a non-heuristic format match `confirmed` whether or not git tracks the file (`scanSecrets` in `src/scan/secrets.ts`), and keeps the tracking fact in `evidence[]` where it belongs: tracked, untracked and no-repository still read differently. Git-history findings are `confirmed` too, because a commit record proves the value was published, not that it is a live credential. The same mislabel existed for dependency findings, so `scanSca` (`src/scan/sca.ts`) now marks an advisory range hit `confirmed`: it is an authoritative lookup, not an execution. Blocking is unchanged — `isBlocking` accepts `confirmed` exactly as it accepts `proven` — so the verdict in this repository and in the fixture is byte-identical in status and blocking count; what changes is the label and the score weight (0.7 instead of 1.0 for these classes). `renderSecurity` now prints `proven — proof harness executed` / `confirmed — static evidence, not executed`, `README.md` and the `FindingStatus` comment define the two the same way, and `docs/agent.md`'s statement that proven findings have a runnable harness is now literally true. Verified: a committed Stripe key in a tracked file reports `confirmed` with the `git` exposure evidence and a scan containing only static findings has `counts.proven` 0; the tracked-secret case and the advisory case are regression tests (`tests/scan.test.ts`); self-scan is still SHIP — 0 blocking, 5 findings.
 ```
 
 ```
@@ -604,9 +607,9 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low) and all four P5 findings (two Medium, two Low) are fixed in the commits that add this note, so the current open posture is **0 Critical, 1 High, 5 Medium, 7 Low — 13 of 34 open**.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low) and P6-4 (the last High) are fixed in the commits that add this note, so the current open posture is **0 Critical, 0 High, 5 Medium, 7 Low — 12 of 34 open**.
 
-Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). Two of those three — availability (P2-1) and the unauthenticated dashboard (P4-1/P4-2) — are now closed; the remaining High is the `proven` label (P6-4).
+Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). All three — availability (P2-1), the unauthenticated dashboard (P4-1/P4-2) and the `proven` label (P6-4) — are now closed, so no High remains open.
 
 ## 6. Top 5 Priority Fixes
 
@@ -615,7 +618,7 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | 1 | **Authenticate and constrain the dashboard API** — P4-1/P4-2 **done**: loopback by default, `SHIPCHECK_TOKEN` mandatory for any non-loopback bind and checked on every route except `/api/health`, `realpath` containment on `POST /api/projects`, JSON content-type + Origin check on mutations. Remaining: P6-6 (security headers) | **M** | Blast radius is the whole host filesystem plus the ability to rewrite a project's policy file. Likelihood is “always” in the documented Docker deployment. This is the only finding where an attacker can make the security gate lie *permanently and quietly*. |
 | 2 | **Make the server crash-proof and the verdict fail-closed** — P2-1 **done** (URL parsing moved inside the `try`, `clientError` handler, caught handler promise) and P2-2 **done** (async proof children, serialised scans). Remaining: compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P3) | **S** | Both are small diffs with enormous downside. The one-request DoS was trivially reproducible and is now closed; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
 | 3 | **Stop executing repo-derived code with the CI environment** — scrub `env` for the proof child, run proofs in a child with a bounded env, or gate proofs off by default for untrusted sources; remove the “safe to run, imports nothing” claim in `src/prove.ts:13` (P6-3) | **M** | Requires a malicious repository, which is precisely the input a PR security gate accepts. `vm` is documented as not a security boundary and `env: {...process.env}` hands the child every secret the runner holds. Blast radius is CI credentials; likelihood is low but the class of attacker is exactly the one being scanned for. |
-| 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** — P3-2/P3-3 **done** (artifact validation, config problems now named on stderr). Remaining: P6-4 | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
+| 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** — all three **done**: P3-2/P3-3 (artifact validation, config problems now named on stderr), P6-4 (`proven` now requires an executed proof, and the label says so) | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
 | 5 | **Fix the publishable surface and the parsers with zero coverage** — P1-3 **done**: the phantom `main`/`types` are gone and the package is documented CLI-only. Remaining: `VERSION`, lockfile metadata (P8-2, P8-1); add pnpm/yarn/`globToRegExp`/`ignoreExpired` tests (P7-1) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
 
 ## 7. What's Done Well
@@ -678,6 +681,9 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Unreadable `Cargo.toml` (after fix) | `policy` where `Cargo.toml` is a directory | exit 0, `Cargo.toml could not be read (EISDIR) … — using the directory name` |
 | Invalid JSON body (after fix) | `POST /api/projects` with `{"path":` | 400 (previously 500) |
 | Test suite (after Phase 5) | `npm test` | 16 tests, 16 pass (~6.0 s) |
+| Status semantics (after fix) | tracked Stripe key in a temp git repo, OSV mock, `scan . --json` | tracked key `confirmed` with `git` exposure evidence; advisory match `confirmed`; `counts.proven` 0 when nothing executed |
+| Test suite (after Phase 6 P6-4) | `npm test` | 17 tests, 17 pass (~6.0 s) — tracked-secret regression added |
+| Self-scan after the status fix | `scan . --json`, `report . --check` | SHIP, 0 blocking, score 90, 5 findings, 0 proven; committed `SECURITY.md` still matches after metadata masking |
 | Boolean flags | `serve --help --rescan`, `serve --host 0.0.0.0 --allow-remote` | both parse; neither is treated as a value flag |
 | `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |
 

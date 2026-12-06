@@ -27,9 +27,9 @@ function locationOf(finding: Finding): string {
 function statusLabel(finding: Finding): string {
   switch (finding.status) {
     case 'proven':
-      return 'proven — executed proof';
+      return 'proven — proof harness executed';
     case 'confirmed':
-      return 'confirmed — static evidence';
+      return 'confirmed — static evidence, not executed';
     case 'suspected':
       return 'unverified — heuristic or proof did not reproduce';
     case 'refuted':

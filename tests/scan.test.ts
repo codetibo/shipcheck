@@ -64,6 +64,11 @@ test('scan finds the fixture vulnerabilities, proves the SAST sinks and writes a
   assert.equal(secret.category, 'secrets');
   assert.ok(secret.snippet, 'secret finding needs a redacted snippet');
   assert.ok(!secret.snippet!.includes('Zx8Qp2Vr7Lm4Xw9Tn6Bs3Hd5'), 'secret must never be printed in full');
+  assert.equal(
+    secret.status,
+    'suspected',
+    'the entropy-only rule is a heuristic and must stay unverified',
+  );
 
   assert.ok(
     result.findings.some((finding) => finding.ruleId === 'iac/docker-latest-tag'),
@@ -191,7 +196,7 @@ test('a baseline lets an existing repo adopt the policy without blocking on day 
   assert.equal(third.verdict.status, 'NOT YET');
 });
 
-test('SCA resolves lockfile versions and maps OSV advisories to a proven finding', async () => {
+test('SCA resolves lockfile versions and maps OSV advisories to a confirmed finding', async () => {
   const root = await copyFixture();
   const server = http.createServer((req, res) => {
     let body = '';
@@ -245,7 +250,11 @@ test('SCA resolves lockfile versions and maps OSV advisories to a proven finding
     assert.equal(result.findings.length, 1);
     const finding = result.findings[0]!;
     assert.equal(finding.ruleId, 'sca/GHSA-test-0001');
-    assert.equal(finding.status, 'proven');
+    assert.equal(
+      finding.status,
+      'confirmed',
+      'an advisory range match is a lookup, not an execution',
+    );
     assert.equal(finding.severity, 'high');
     assert.equal(finding.dependency?.name, 'lodash');
     assert.equal(finding.dependency?.version, '4.17.20');
@@ -408,6 +417,37 @@ function runGit(root: string, args: string[]): string {
 /** Built at runtime so this file never contains a literal that scanners flag. */
 const FAKE_STRIPE_KEY = ['sk', 'live', '9fK2mQ7pX4vN8sT1wZ6yB3cD'].join('_');
 
+test('a tracked secret is confirmed by exposure, not called proven without an executed proof', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-tracked-'));
+  await fs.mkdir(path.join(root, 'src'), { recursive: true });
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'tracked-fixture' }));
+  await fs.writeFile(
+    path.join(root, 'src', 'billing.ts'),
+    `export const billingKey = '${FAKE_STRIPE_KEY}';\n`,
+  );
+  runGit(root, ['init', '-q']);
+  runGit(root, ['add', '.']);
+  runGit(root, ['commit', '-qm', 'add billing integration']);
+
+  const result = await scan(root);
+  const tracked = result.findings.find(
+    (finding) => finding.ruleId === 'secrets/stripe-key' && !finding.history,
+  );
+  assert.ok(tracked, 'expected the tracked key to be reported');
+  assert.equal(
+    tracked.status,
+    'confirmed',
+    'git tracking proves exposure, not validity: only an executed proof may be proven',
+  );
+  assert.ok(
+    tracked.evidence.some(
+      (evidence) => evidence.kind === 'git' && /tracked by git/.test(evidence.summary),
+    ),
+    'the tracking fact stays as exposure evidence',
+  );
+  assert.equal(result.verdict.counts.proven, 0, 'nothing was executed, so nothing is proven');
+});
+
 test('git history finds secrets that were removed from HEAD', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-history-'));
   await fs.mkdir(path.join(root, 'src'), { recursive: true });
@@ -438,7 +478,11 @@ test('git history finds secrets that were removed from HEAD', async () => {
     (finding) => finding.ruleId === 'secrets/stripe-key' && finding.history,
   );
   assert.ok(history, 'expected a history finding for the removed key');
-  assert.equal(history.status, 'proven');
+  assert.equal(
+    history.status,
+    'confirmed',
+    'a commit record is exposure evidence; only an executed proof may be proven',
+  );
   assert.equal(history.category, 'secrets');
   assert.equal(history.file, 'src/billing.ts');
   assert.match(history.history!.commit, /^[0-9a-f]{40}$/);

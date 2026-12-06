@@ -244,11 +244,10 @@ export async function scanSecrets(ctx) {
                 seen.add(key);
                 secretHashes.add(sha256(value));
                 const isTracked = tracked ? tracked.has(file.path) : null;
-                const status = rule.heuristic
-                    ? 'suspected'
-                    : isTracked === true
-                        ? 'proven'
-                        : 'confirmed';
+                // Git tracking proves exposure, not validity: the match is still
+                // static evidence, so it cannot be `proven`. Only a proof harness
+                // that actually ran may claim that.
+                const status = rule.heuristic ? 'suspected' : 'confirmed';
                 const evidence = [
                     {
                         kind: 'format',
@@ -514,7 +513,9 @@ async function scanGitHistory(ctx, treeHashes) {
             title: `${record.rule.title} (removed from HEAD, still in git history)`,
             severity: record.rule.severity,
             category: 'secrets',
-            status: 'proven',
+            // Format match plus a commit record: strong evidence of exposure, but
+            // nothing was executed. Only a proof harness can make a finding `proven`.
+            status: 'confirmed',
             message: `A ${record.rule.provider} credential appears in git history at ${record.path}:${record.line} (commit ${shortSha}).`,
             why: `${record.rule.why} Deleting the file does not remove the value: it is stored in the commit object and is served by any clone or fork.`,
             fix: `${record.rule.fix} Because the value is in history, rotate it and rewrite history with git filter-repo (or BFG), then force-push and let collaborators re-clone.`,

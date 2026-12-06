@@ -78,9 +78,9 @@ is documented in [`docs/agent.md`](docs/agent.md).
 
 | Surface | What it checks | Confidence |
 | --- | --- | --- |
-| **Secrets** | 14 provider formats (AWS, GitHub, GitLab, Stripe, Slack, Google, npm, SendGrid, OpenAI/Anthropic, private keys, JWTs, DB URLs) plus a high-entropy assignment heuristic | Format-validated. `proven` when the file is tracked by git or found in a commit |
+| **Secrets** | 14 provider formats (AWS, GitHub, GitLab, Stripe, Slack, Google, npm, SendGrid, OpenAI/Anthropic, private keys, JWTs, DB URLs) plus a high-entropy assignment heuristic | Format-validated, `confirmed`; git tracking or a commit record is added as exposure evidence. Only an executed proof makes a finding `proven` |
 | **SAST** | 14 AST rules across TypeScript/JavaScript: SQL injection, command injection, `eval`, XSS sinks, path traversal, open redirect, SSRF, ReDoS, weak hashes, insecure randomness, `jwt` `none`, disabled TLS verification, wildcard CORS with credentials, `spawn({shell:true})` | Taint-tracked. `proven` when the sink argument can be re-executed with a payload |
-| **SCA** | Every resolved version in npm lockfiles, Python manifests (`poetry.lock`, `uv.lock`, `Pipfile.lock`, pinned `requirements*.txt`), Maven (`pom.xml`), Go (`go.mod`) and RubyGems (`Gemfile.lock`), queried against [OSV.dev](https://osv.dev) | `proven`: the exact resolved version is in the advisory's affected range |
+| **SCA** | Every resolved version in npm lockfiles, Python manifests (`poetry.lock`, `uv.lock`, `Pipfile.lock`, pinned `requirements*.txt`), Maven (`pom.xml`), Go (`go.mod`) and RubyGems (`Gemfile.lock`), queried against [OSV.dev](https://osv.dev) | `confirmed`: the exact resolved version is in the advisory's affected range |
 | **IaC / config** | Unpinned base images, root containers, secrets baked into `ENV`/`ARG`, `curl \| sh`, privileged/host-network compose services, `pull_request_target` + PR checkout, `permissions: write-all`, untrusted `${{ }}` in `run:`, committed `.env` | Config facts, `confirmed` |
 
 History is scanned as well. `git log --all -p` is parsed for credentials that
@@ -93,10 +93,11 @@ existing clones, forks or CI caches.
 Every finding carries a status, and the status is visible everywhere — CLI,
 `SECURITY.md`, dashboard:
 
-- **proven** — we executed something. Either a proof harness reproduced the
-  dataflow, or an advisory matched the exact resolved version.
-- **confirmed** — direct static evidence (sink + source in the same file, a
-  provider-valid secret, a config fact). Strong, but not executed.
+- **proven** — a generated proof harness ran and reproduced the issue. This is
+  the only way a finding gets the label; a static match is never called proof.
+- **confirmed** — direct static evidence: sink and source in the same file, a
+  format-valid secret that git tracks or a commit records, an advisory match on
+  the exact resolved version, a config fact. Strong, but not executed.
 - **suspected** — a heuristic (e.g. entropy-only secret) or a proof that did not
   reproduce. Hidden from the verdict by default and never blocks unless
   `policy.suspectedBlocks` is enabled.

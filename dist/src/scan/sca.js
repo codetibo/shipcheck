@@ -642,7 +642,9 @@ export async function scanSca(ctx) {
                 title: `${versionLabel} is affected by ${vuln.id}`,
                 severity,
                 category: 'sca',
-                status: 'proven',
+                // The resolved version falls inside the advisory's affected range: an
+                // authoritative lookup, but not an execution, so it is `confirmed`.
+                status: 'confirmed',
                 message: truncate(vuln.summary ?? vuln.id, 180),
                 why: truncate(vuln.details ?? vuln.summary ?? 'Known vulnerability in a resolved dependency version.', 400),
                 fix: fixed
