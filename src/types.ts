@@ -221,6 +221,8 @@ export interface ScanOptions {
   history?: boolean;
   /** Set false to skip writing repo artifacts (`--no-report`). */
   writeReport?: boolean;
+  /** Operator-level OSV endpoint (`SHIPCHECK_OSV_URL`); repo config is not trusted for it. */
+  osvUrl?: string;
   log: (message: string) => void;
   onProgress?: (message: string) => void;
 }

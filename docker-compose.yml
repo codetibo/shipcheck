@@ -20,6 +20,8 @@ services:
       SHIPCHECK_TOKEN: "${SHIPCHECK_TOKEN:-}"
       # Set to 1 to skip the OSV dependency audit (air-gapped).
       SHIPCHECK_OFFLINE: "${SHIPCHECK_OFFLINE:-}"
+      # OSV mirror for the dependency audit; repo config cannot set this.
+      SHIPCHECK_OSV_URL: "${SHIPCHECK_OSV_URL:-}"
     command:
       - serve
       - --host

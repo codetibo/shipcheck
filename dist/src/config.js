@@ -179,17 +179,26 @@ function coercePolicy(input, problems) {
     }
     return policy;
 }
-export async function loadConfig(root) {
+export async function loadConfig(root, options = {}) {
     const configPath = await findConfigFile(root);
     const project = await detectProjectName(root);
-    if (!configPath)
-        return emptyConfig(project);
+    const trustedOsvUrl = options.osvUrl?.trim() || undefined;
+    if (!configPath) {
+        const config = emptyConfig(project);
+        if (trustedOsvUrl)
+            config.scan.osvApiUrl = trustedOsvUrl;
+        return config;
+    }
     // The file existed a moment ago, so a null here means it vanished; either
     // way there is no config to apply. A malformed file is different: it throws,
     // because silently reverting to defaults used to drop every ignore rule.
     const document = await readJsonFile(configPath);
-    if (document === null)
-        return emptyConfig(project);
+    if (document === null) {
+        const config = emptyConfig(project);
+        if (trustedOsvUrl)
+            config.scan.osvApiUrl = trustedOsvUrl;
+        return config;
+    }
     const parsed = jsonObject(document, configPath);
     if (parsed.version !== undefined && parsed.version !== 1) {
         throw new JsonFileError(configPath, `declares version ${JSON.stringify(parsed.version)}; this build understands version 1`);
@@ -221,6 +230,18 @@ export async function loadConfig(root) {
             }
             readScanSetting(scan, key, value);
         }
+    }
+    // The OSV endpoint is where the scanner sends its outbound request, so it is
+    // operator configuration, not repository configuration: a pull request could
+    // otherwise aim the audit at a metadata service or an internal host. The
+    // operator's SHIPCHECK_OSV_URL always wins; a value in this file is named and
+    // ignored rather than trusted.
+    if (trustedOsvUrl) {
+        scan.osvApiUrl = trustedOsvUrl;
+    }
+    else if (scan.osvApiUrl !== defaults.osvApiUrl) {
+        problems.push(`"scan.osvApiUrl" points at ${JSON.stringify(scan.osvApiUrl)} inside this repository — ignored; set SHIPCHECK_OSV_URL to use a mirror`);
+        scan.osvApiUrl = defaults.osvApiUrl;
     }
     const policy = coercePolicy(parsed.policy === undefined ? undefined : jsonObject(parsed.policy, configPath), problems);
     if (parsed.project !== undefined && typeof parsed.project !== 'string') {

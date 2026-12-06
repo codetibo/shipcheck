@@ -14,7 +14,7 @@ import { startServer } from '../src/server/server.js';
 import { openStore, recordScan } from '../src/store/db.js';
 import { asScanId } from '../src/types.js';
 import type { ScanContext, ScanResult } from '../src/types.js';
-import { globToRegExp, scanConfigDefaults } from '../src/util.js';
+import { envOsvUrl, globToRegExp, scanConfigDefaults } from '../src/util.js';
 
 const FIXTURE = path.resolve('tests/fixtures/vulnerable-app');
 
@@ -270,13 +270,10 @@ test('SCA resolves lockfile versions and maps OSV advisories to a confirmed find
 
 test('a dependency audit that cannot run makes the verdict incomplete instead of silently passing', async () => {
   const root = await copyFixture();
-  await fs.writeFile(
-    path.join(root, 'shipcheck.config.json'),
-    JSON.stringify({ version: 1, scan: { osvApiUrl: 'http://127.0.0.1:9' } }),
-  );
   const result = await runScan({
     root,
     offline: false,
+    osvUrl: 'http://127.0.0.1:9',
     updateBaseline: false,
     ignoreBaseline: false,
     log: () => {},
@@ -285,6 +282,47 @@ test('a dependency audit that cannot run makes the verdict incomplete instead of
   assert.equal(sca?.status, 'error');
   assert.ok(result.verdict.reasons.some((reason) => reason.ruleId === 'scan/sca'));
   assert.equal(result.verdict.status, 'NOT YET');
+});
+
+test('a repository cannot aim the dependency audit at its own endpoint', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-osv-'));
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'osv-fixture' }));
+  await fs.writeFile(
+    path.join(root, 'shipcheck.config.json'),
+    JSON.stringify({ version: 1, scan: { osvApiUrl: 'http://169.254.169.254/latest' } }),
+  );
+
+  const stderr = captureStderr();
+  const config = await (async () => {
+    try {
+      return await loadConfig(root);
+    } finally {
+      stderr.restore();
+    }
+  })();
+
+  assert.equal(config.scan.osvApiUrl, 'https://api.osv.dev', 'the repository value is not used');
+  assert.match(
+    stderr.output.join(''),
+    /"scan\.osvApiUrl" points at "http:\/\/169\.254\.169\.254\/latest" inside this repository — ignored; set SHIPCHECK_OSV_URL/,
+    'the ignored endpoint must be named, not silently dropped',
+  );
+
+  const trusted = await loadConfig(root, { osvUrl: 'http://127.0.0.1:9999/' });
+  assert.equal(trusted.scan.osvApiUrl, 'http://127.0.0.1:9999/', 'the operator override is used');
+});
+
+test('SHIPCHECK_OSV_URL is validated as an http(s) URL', () => {
+  assert.equal(envOsvUrl({ SHIPCHECK_OSV_URL: 'https://mirror.internal/osv/' }), 'https://mirror.internal/osv');
+  assert.equal(envOsvUrl({}), undefined);
+  assert.equal(envOsvUrl({ SHIPCHECK_OSV_URL: '   ' }), undefined);
+  for (const value of ['file:///etc/passwd', 'not a url', 'ftp://mirror.internal']) {
+    assert.throws(
+      () => envOsvUrl({ SHIPCHECK_OSV_URL: value }),
+      /SHIPCHECK_OSV_URL must be an http\(s\) URL/,
+      `${value} must be rejected`,
+    );
+  }
 });
 
 test('dashboard API serves projects, findings and the static app', async () => {

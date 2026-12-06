@@ -44,7 +44,7 @@ export async function saveBaseline(root, findings) {
 export async function runScan(options) {
     const root = path.resolve(options.root);
     const startedAt = new Date();
-    const config = await loadConfig(root);
+    const config = await loadConfig(root, { osvUrl: options.osvUrl });
     if (options.history === false)
         config.scan.gitHistory = false;
     const log = (message) => {

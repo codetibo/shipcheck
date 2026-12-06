@@ -11,6 +11,10 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 
 ### Changed
 
+- The OSV endpoint is operator configuration. `scan.osvApiUrl` in a repository
+  config is named on stderr and ignored, because that file travels with the code
+  being scanned and could aim the audit at a metadata service or an internal
+  host. Use `SHIPCHECK_OSV_URL` (validated as an http(s) URL) for a mirror.
 - `proven` now means what it says: a generated proof harness executed and
   reproduced the issue. A secret whose format matched (even in a git-tracked
   file or a commit record) and a dependency whose resolved version falls in an

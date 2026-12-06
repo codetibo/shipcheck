@@ -40,7 +40,7 @@
           "type": "string",
           "format": "uri",
           "default": "https://api.osv.dev",
-          "description": "OSV API base URL. Override for an air-gapped mirror."
+          "description": "OSV API base URL. A value set in a repository config is ignored: the operator points at an air-gapped mirror with SHIPCHECK_OSV_URL."
         }
       }
     },

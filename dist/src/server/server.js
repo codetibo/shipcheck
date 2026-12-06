@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig } from '../config.js';
 import { runScan } from '../scan/index.js';
 import { getProject, getScan, listProjects, recordScan, dashboardSummary, } from '../store/db.js';
-import { envFlag, isJsonObject, ShipcheckError } from '../util.js';
+import { envFlag, envOsvUrl, isJsonObject, ShipcheckError } from '../util.js';
 import { asFindingId, asProjectId, asScanId } from '../types.js';
 import { pathExists } from '../util.js';
 const TOKEN_COOKIE = 'shipcheck_token';
@@ -193,6 +193,7 @@ async function scanProject(root) {
     return runScan({
         root,
         offline: envFlag('SHIPCHECK_OFFLINE') === true,
+        osvUrl: envOsvUrl(),
         updateBaseline: false,
         ignoreBaseline: false,
         log: () => { },

@@ -9,7 +9,7 @@ import { applyPolicy, computeVerdict } from './verdict.js';
 import { renderSecurity, securityReportDrift } from './report/markdown.js';
 import { findProjectIdByPath, openStore, recordScan, } from './store/db.js';
 import { startServer } from './server/server.js';
-import { color, envFlag, envPort, parseArgs, plural, SEVERITY_COLOR, severityBar, truncate, validateEnvironment, } from './util.js';
+import { color, envFlag, envOsvUrl, envPort, parseArgs, plural, SEVERITY_COLOR, severityBar, truncate, validateEnvironment, } from './util.js';
 const VERSION = '0.1.0';
 const SEVERITY_LABEL = {
     critical: 'CRITICAL',
@@ -57,6 +57,7 @@ function printHelp() {
   ${color.bold('Scan options')}
     --json              machine-readable output (one object)
     --offline           skip the OSV dependency audit explicitly
+    SHIPCHECK_OSV_URL=<url>  OSV mirror; repo config cannot set the endpoint
     --no-sca            skip dependencies
     --no-sast           skip code analysis
     --no-secrets        skip credential scanning
@@ -210,6 +211,7 @@ async function scanCommand(root, flags) {
     const result = await runScan({
         root,
         offline: Boolean(flags.offline),
+        osvUrl: envOsvUrl(),
         only,
         updateBaseline: Boolean(flags['update-baseline']),
         ignoreBaseline: Boolean(flags['no-baseline']),
@@ -384,6 +386,7 @@ async function registerProject(root, store, log, force = false) {
     const result = await runScan({
         root,
         offline: envFlag('SHIPCHECK_OFFLINE') === true,
+        osvUrl: envOsvUrl(),
         updateBaseline: false,
         ignoreBaseline: false,
         log: () => { },

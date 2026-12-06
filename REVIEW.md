@@ -418,7 +418,7 @@ Fix applied: all three now keep the fallback but name the reason. `init` prints 
 | A07 Auth failures | **Implemented where it matters** — a shared token guards every route except `/api/health` whenever `SHIPCHECK_TOKEN` is set, and is mandatory for any non-loopback bind (P4-1, fixed) |
 | A08 Data/software integrity | **Finding (low)** — `dist/` is committed; CI verifies freshness (`shipcheck.yml:36-37`) which is a reasonable control. `SHA-256` integrity present in `package-lock.json` for all 4 entries |
 | A09 Logging & monitoring | **Finding (low)** — no structured logging; P5-1/P5-2 fixed: failures log with a request id and persistence failures are reported |
-| A10 SSRF | **Finding** — P6-5 |
+| A10 SSRF | **Fixed after this review** — P6-5: the OSV endpoint is operator-set (`SHIPCHECK_OSV_URL`), validated as http(s), and no longer read from the scanned repository's config |
 
 ```
 [High] The verdict claims "proven" for findings that were never executed (fixed after this review)
@@ -437,14 +437,17 @@ Fix applied: `proven` now has exactly one writer — `runProofs` (`src/prove.ts:
 ```
 
 ```
-[Medium] SSRF: the OSV endpoint comes from the scanned repository's own config
-File: src/scan/sca.ts:555-600 (`queryOsv`), config surface src/config.ts:190-200, schema `shipcheck.schema.json:39-44`
+[Medium] SSRF: the OSV endpoint comes from the scanned repository's own config (fixed after this review)
+File: src/scan/sca.ts:555-600 (`queryOsv`), config surface src/config.ts:190-200, schema `shipcheck.schema.json:39-44` — after the fix: the endpoint resolution in `loadConfig` (`src/config.ts`), `envOsvUrl` (`src/util.ts`), and the `osvUrl` option in `src/types.ts` used by `src/scan/index.ts`, `src/cli.ts` and `src/server/server.ts`
 Category: SSRF (OWASP A10)
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   const base = ctx.config.scan.osvApiUrl.replace(/\/+$/, '');
   const response = await fetch(`${base}/v1/querybatch`, { method: 'POST', ... signal: AbortSignal.timeout(30000) });
 Why it matters: the feature (air-gapped mirrors) is legitimate, but the value is read from `shipcheck.config.json` **inside the repo being scanned**, and the scanner runs on the operator's machine / in CI. A PR that adds `"scan": { "osvApiUrl": "http://169.254.169.254/latest" }` makes the reviewer's machine (or a CI runner with metadata-service access) issue an authenticated-context POST to an internal endpoint and parse the response as an advisory. The scan then reports `sca: error` → NOT YET, which is fail-closed, but the request has already left. Response data is only used for advisory severity, so this is blind-ish exfiltration of the package list to an attacker host, plus internal-IP probing.
 Suggested fix: only honour `osvApiUrl` from an explicit CLI flag or a user-level config (`$XDG_CONFIG_HOME/shipcheck`), not from repo config; if repo config must be honoured, require `https` and reject private/link-local ranges after DNS resolution (allowlist by host).
+
+Fix applied: took the first option. The endpoint is now operator configuration: `SHIPCHECK_OSV_URL`, read through a validating `envOsvUrl()` (`src/util.ts`) that accepts only http(s) and strips trailing slashes, is threaded through `ScanOptions.osvUrl` into `loadConfig`, where it overrides whatever the file says. Without it, a `scan.osvApiUrl` that differs from the built-in default is written to stderr (`"scan.osvApiUrl" points at … inside this repository — ignored; set SHIPCHECK_OSV_URL to use a mirror`) and replaced with `https://api.osv.dev`, so a pull request can no longer choose where the audit sends its request, and a value pointing at the default is not noisy. Both scan paths use it — the CLI (`scan`, and project registration in `serve`) and the dashboard's scan queue, which reads its own process environment — and `docker-compose.yml` passes `SHIPCHECK_OSV_URL` through, so the Docker deployment keeps a mirror option. `SHIPCHECK_OSV_URL=ftp://…` exits 2 at startup naming the variable. Air-gapped mirrors keep working through that variable; `--offline` still skips the audit. README (environment list and air-gap note), the JSON schema description, the scanner's own remediation text and an Unreleased CHANGELOG entry say the same. Verified against a trap HTTP server that counts requests: a repo declaring `osvApiUrl: http://127.0.0.1:<trap>` produced **0** requests to the trap plus the warning above, while the same repo with `SHIPCHECK_OSV_URL` pointed at the trap produced **1** request and a SHIP verdict. A DNS-rebinding-resistant allowlist was not built — with the repo's value ignored entirely there is no attacker-controlled host left to resolve.
 ```
 
 ```
@@ -492,7 +495,7 @@ Why it matters: `redactSecret` keeps the first 4 and last 2 characters (`src/uti
 Suggested fix: shorten the retained prefix/suffix to 2/0 characters for `critical` provider rules; write artifacts with `mode: 0o600`; add a documented note that `.shipcheck/` must be treated as sensitive; if the dashboard is to run multi-tenant, encrypt the `report` column with a key from `SHIPCHECK_KEY` (AES-256-GCM), not from the repo.
 ```
 
-Verdicts for the rest of 6.2: **no hardcoded keys** (checked: `src/` contains no literal credentials; the fixture key in `tests/scan.test.ts:296` is assembled at runtime for exactly this reason, and `tests/fixtures/vulnerable-app/.env` is gitignored — verified with `git check-ignore` and `git ls-files`). **No TLS verification disabled** (`rejectUnauthorized`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `strictSSL` appear only as detection patterns in `src/scan/sast.ts:375`, never as usage). **No client-side crypto theater.** **PGP: not applicable** (no PGP/asymmetric code). **Outbound calls are HTTPS by default** (`https://api.osv.dev`), with the exception noted in P6-5.
+Verdicts for the rest of 6.2: **no hardcoded keys** (checked: `src/` contains no literal credentials; the fixture key in `tests/scan.test.ts:296` is assembled at runtime for exactly this reason, and `tests/fixtures/vulnerable-app/.env` is gitignored — verified with `git check-ignore` and `git ls-files`). **No TLS verification disabled** (`rejectUnauthorized`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `strictSSL` appear only as detection patterns in `src/scan/sast.ts:375`, never as usage). **No client-side crypto theater.** **PGP: not applicable** (no PGP/asymmetric code). **Outbound calls are HTTPS by default** (`https://api.osv.dev`); the exception noted in P6-5 (a repo-chosen endpoint) is closed — the endpoint is now operator-set — and `SHIPCHECK_OSV_URL` may still be plain http for a local mirror.
 
 **6.3 Security protocols**
 
@@ -616,7 +619,7 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High) and two of the three P7 findings (one Medium, one Low) are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 4 Medium, 5 Low — 9 of 34 open**.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High), P6-5 and two of the three P7 findings (one Medium, one Low) are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 3 Medium, 5 Low — 8 of 34 open**.
 
 Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). All three — availability (P2-1), the unauthenticated dashboard (P4-1/P4-2) and the `proven` label (P6-4) — are now closed, so no High remains open.
 
@@ -698,6 +701,9 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Config coercion (after fix, Phase 7) | `loadConfig` with mistyped `scan`/`policy` keys, stderr captured | each problem named, defaults kept, valid values applied |
 | Mock contract (after fix, Phase 7) | `tsc -p tsconfig.json --noEmit`, polyglot test | mock returns `OsvBatchEntry`, advisories carry Maven/Go/RubyGems and are asserted to match the queried ecosystem |
 | Test suite (after Phase 7) | `npm test` | 22 tests, 22 pass (~6.1 s) — five added |
+| Repo-chosen OSV endpoint (after fix) | scan a trap-declared `osvApiUrl`, then the same repo with `SHIPCHECK_OSV_URL` | 0 requests to the trap + one named warning, then 1 request and SHIP |
+| Bad OSV override (after fix) | `SHIPCHECK_OSV_URL=ftp://mirror.internal scan .` | exit 2, `must be an http(s) URL, got "ftp://mirror.internal"` |
+| Test suite (after Phase 6 P6-5) | `npm test` | 24 tests, 24 pass (~6.1 s) — repo-endpoint and env-URL tests added |
 | Self-scan after the status fix | `scan . --json`, `report . --check` | SHIP, 0 blocking, score 90, 5 findings, 0 proven; committed `SECURITY.md` still matches after metadata masking |
 | Boolean flags | `serve --help --rescan`, `serve --host 0.0.0.0 --allow-remote` | both parse; neither is treated as a value flag |
 | `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |

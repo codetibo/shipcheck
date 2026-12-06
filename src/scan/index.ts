@@ -77,7 +77,7 @@ interface ScannerEntry {
 export async function runScan(options: ScanOptions): Promise<ScanResult> {
   const root = path.resolve(options.root);
   const startedAt = new Date();
-  const config = await loadConfig(root);
+  const config = await loadConfig(root, { osvUrl: options.osvUrl });
   if (options.history === false) config.scan.gitHistory = false;
 
   const log = (message: string) => {

@@ -14,7 +14,7 @@ import {
   dashboardSummary,
   type Store,
 } from '../store/db.js';
-import { envFlag, isJsonObject, ShipcheckError } from '../util.js';
+import { envFlag, envOsvUrl, isJsonObject, ShipcheckError } from '../util.js';
 import { asFindingId, asProjectId, asScanId } from '../types.js';
 import type { FindingId, ScanResult } from '../types.js';
 import { pathExists } from '../util.js';
@@ -212,6 +212,7 @@ async function scanProject(root: string): Promise<ScanResult> {
   return runScan({
     root,
     offline: envFlag('SHIPCHECK_OFFLINE') === true,
+    osvUrl: envOsvUrl(),
     updateBaseline: false,
     ignoreBaseline: false,
     log: () => {},

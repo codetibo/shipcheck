@@ -128,7 +128,7 @@ export function computeVerdict(input: VerdictInput): Verdict {
       status: 'confirmed',
       why: 'A scan that could not run cannot certify the repository. Unaudited surfaces must be reported, not assumed clean.',
       fix: scanner.name === 'sca'
-        ? 'Re-run with network access (or point `scan.osvApiUrl` at a mirror), or run with `--offline` to explicitly accept that dependencies were not audited.'
+        ? 'Re-run with network access (or set `SHIPCHECK_OSV_URL` to a mirror), or run with `--offline` to explicitly accept that dependencies were not audited.'
         : `Resolve the error and re-run: ${scanner.detail ?? 'see scan output'}`,
       findingIds: [],
       locations: [],

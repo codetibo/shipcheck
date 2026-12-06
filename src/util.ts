@@ -442,11 +442,33 @@ export function envPort(name: string, env: NodeJS.ProcessEnv = process.env): num
   return port;
 }
 
+/**
+ * The OSV endpoint is the scanner's outbound address, so the operator sets it,
+ * not the repository being scanned. Empty means unset; only http(s) is allowed.
+ */
+export function envOsvUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = env.SHIPCHECK_OSV_URL;
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (value === '') return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new EnvError(`SHIPCHECK_OSV_URL must be an http(s) URL, got ${JSON.stringify(raw)}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new EnvError(`SHIPCHECK_OSV_URL must be an http(s) URL, got ${JSON.stringify(raw)}`);
+  }
+  return value.replace(/\/+$/, '');
+}
+
 /** Check every variable the tool reads once, at start-up, so the failure names it. */
 export function validateEnvironment(env: NodeJS.ProcessEnv = process.env): void {
   envFlag('SHIPCHECK_OFFLINE', env);
   envFlag('SHIPCHECK_DEBUG', env);
   envPort('SHIPCHECK_PORT', env);
+  envOsvUrl(env);
 }
 
 /* --------------------------------------------------------------------- git */

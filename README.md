@@ -247,7 +247,8 @@ all capabilities dropped and `no-new-privileges`. `/data` is the only writable
 state; `/repos` must be writable because scans write `SECURITY.md` into projects.
 
 Environment variables: `SHIPCHECK_DATA_DIR`, `SHIPCHECK_HOST`,
-`SHIPCHECK_PORT`, `SHIPCHECK_TOKEN`, `SHIPCHECK_OFFLINE=1`, `SHIPCHECK_DEBUG=1`.
+`SHIPCHECK_PORT`, `SHIPCHECK_TOKEN`, `SHIPCHECK_OFFLINE=1`, `SHIPCHECK_OSV_URL`,
+`SHIPCHECK_DEBUG=1`.
 The image starts with `--allow-remote`, so `SHIPCHECK_TOKEN` is mandatory in
 Docker and `docker run` refuses to start without it.
 
@@ -264,7 +265,10 @@ Docker and `docker run` refuses to start without it.
 ```
 
 Exit `1` fails the job when the verdict is NOT YET. `--offline` is available for
-air-gapped runners, and `scan.osvApiUrl` can point at an OSV mirror.
+air-gapped runners, and `SHIPCHECK_OSV_URL` points the audit at an OSV mirror.
+That endpoint is deliberately not read from `shipcheck.config.json`: the config
+file belongs to the repository being scanned, and a pull request must not be
+able to aim the scanner's outbound request at an internal host.
 
 This repo gates its own pull requests with the bundled
 [`.github/workflows/shipcheck.yml`](.github/workflows/shipcheck.yml): full
