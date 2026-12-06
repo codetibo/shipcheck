@@ -15,6 +15,13 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
   database at rest (AES-256-GCM, per-file scrypt salt). Plaintext files stay
   readable and are re-encrypted on the next write; `SECURITY.md` stays plaintext
   because it is the reviewed artifact.
+- `shipcheck rekey` re-encrypts artifacts, proofs and the database from
+  `SHIPCHECK_KEY` to `SHIPCHECK_NEW_KEY`, and encrypts artifacts that were never
+  keyed. Nothing is written until every file has been read and verified.
+- `shipcheck export` writes the last scan as plaintext JSON (stdout, or `--out`
+  as an owner-only file) for a reviewer who should not need the key.
+- The dashboard reports `encrypted at rest` / `plaintext at rest` in the footer
+  from the key the server was started with.
 
 ### Changed
 

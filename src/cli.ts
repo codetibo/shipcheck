@@ -4,7 +4,9 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import process from 'node:process';
 import { loadConfig, saveConfig, starterConfig, emptyConfig } from './config.js';
+import { encryptionKey } from './crypto.js';
 import { runProofs } from './prove.js';
+import { rekeyStore } from './rekey.js';
 import {
   loadBaseline,
   readScanArtifact,
@@ -31,6 +33,7 @@ import {
   severityBar,
   truncate,
   validateEnvironment,
+  writePrivateFile,
 } from './util.js';
 
 /**
@@ -98,6 +101,8 @@ function printHelp(): void {
     shipcheck report --check         fail when the committed SECURITY.md is stale
     shipcheck init [dir]             write shipcheck.config.json
     shipcheck policy [dir]           print the effective policy
+    shipcheck export [dir]           write the last scan as plaintext JSON for review
+    shipcheck rekey [dir]            re-encrypt artifacts + DB under SHIPCHECK_NEW_KEY
     shipcheck serve [dir]            local dashboard (default 127.0.0.1:4173)
 
   ${color.bold('Scan options')}
@@ -128,6 +133,14 @@ function printHelp(): void {
     --data-dir <dir>    default <repo>/.shipcheck (or SHIPCHECK_DATA_DIR)
     --register <dir>    register a project (or every project in a folder)
     --rescan            rescan registered projects on startup
+
+  ${color.bold('Export options')}
+    --from <file>       scan JSON to export (default .shipcheck/last-scan.json)
+    --out <file>        write there instead of stdout (always 0600)
+
+  ${color.bold('Encryption')}
+    SHIPCHECK_KEY=<pass>       encrypt .shipcheck artifacts, proofs and the DB
+    SHIPCHECK_NEW_KEY=<pass>   target key for the rekey command
 
   ${color.bold('Serve auth')}
     SHIPCHECK_TOKEN=<secret>   required for every route except /api/health,
@@ -383,6 +396,75 @@ async function reportCommand(root: string, flags: Record<string, string | boolea
   console.log(`  Refresh and commit it:`);
   console.log(color.gray(`    npx shipcheck scan && git add ${label}`));
   return 1;
+}
+
+/* ----------------------------------------------------------------- export */
+
+/**
+ * Write the last scan back out as plaintext, for a reviewer or an auditor who
+ * should not need the key. The copy is still sensitive: it quotes redacted
+ * credentials and source excerpts.
+ */
+async function exportCommand(root: string, flags: Record<string, string | boolean>): Promise<number> {
+  const from = typeof flags.from === 'string'
+    ? path.resolve(process.cwd(), flags.from)
+    : path.join(root, '.shipcheck', 'last-scan.json');
+  const result = await readScanArtifact(from);
+  if (!result) {
+    console.error(`No scan found at ${displayPath(from)}. Run \`shipcheck scan\` first.`);
+    return 2;
+  }
+
+  const json = `${JSON.stringify(result, null, 2)}\n`;
+  if (typeof flags.out !== 'string') {
+    process.stdout.write(json);
+    return 0;
+  }
+
+  const out = path.resolve(process.cwd(), flags.out);
+  await writePrivateFile(out, json);
+  console.log(
+    color.green('✓') +
+      ` wrote ${displayPath(out)} — ${plural(result.findings.length, 'finding')}, unencrypted (0600)`,
+  );
+  return 0;
+}
+
+/* ------------------------------------------------------------------ rekey */
+
+/** Move the artifacts and the database from `SHIPCHECK_KEY` to `SHIPCHECK_NEW_KEY`. */
+async function rekeyCommand(root: string, flags: Record<string, string | boolean>): Promise<number> {
+  const oldKey = encryptionKey();
+  const newKey = process.env.SHIPCHECK_NEW_KEY;
+  if (!oldKey || !newKey) {
+    console.error(
+      `${color.red('✗')} set SHIPCHECK_KEY to the current key and SHIPCHECK_NEW_KEY to the new one`,
+    );
+    return 2;
+  }
+  if (oldKey === newKey) {
+    console.error(`${color.red('✗')} SHIPCHECK_NEW_KEY must differ from SHIPCHECK_KEY`);
+    return 2;
+  }
+
+  const dataDir = typeof flags['data-dir'] === 'string'
+    ? path.resolve(flags['data-dir'])
+    : process.env.SHIPCHECK_DATA_DIR
+      ? path.resolve(process.env.SHIPCHECK_DATA_DIR)
+      : path.join(root, '.shipcheck');
+  const report = await rekeyStore(root, dataDir, oldKey, newKey);
+
+  const total = report.rekeyed.length + report.encrypted.length;
+  if (total === 0) {
+    console.log(color.yellow('nothing to re-encrypt: no scan artifacts or database found'));
+    return 0;
+  }
+  for (const file of report.rekeyed) console.log(color.gray(`  rekeyed   ${displayPath(file)}`));
+  for (const file of report.encrypted) console.log(color.gray(`  encrypted ${displayPath(file)}`));
+  console.log('');
+  console.log(color.green('✓') + ` ${plural(total, 'file')} now use the new key`);
+  console.log(color.gray('  set SHIPCHECK_KEY to the new key for future scans'));
+  return 0;
 }
 
 /* ------------------------------------------------------------------- init */
@@ -662,6 +744,10 @@ async function main(): Promise<number> {
     }
     case 'report':
       return reportCommand(target, flags);
+    case 'export':
+      return exportCommand(target, flags);
+    case 'rekey':
+      return rekeyCommand(target, flags);
     case 'policy':
       return policyCommand(target);
     case 'serve':

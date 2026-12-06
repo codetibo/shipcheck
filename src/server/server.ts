@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig } from '../config.js';
+import { encryptionKey } from '../crypto.js';
 import { runScan } from '../scan/index.js';
 import {
   getProject,
@@ -357,7 +358,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       }
 
       if (pathname === '/api/summary' && method === 'GET') {
-        sendJson(res, 200, dashboardSummary(options.store));
+        // `encrypted` is operator state, not database state: the dashboard shows
+        // whether the files on disk are envelopes, which is what the browser
+        // cannot see for itself.
+        sendJson(res, 200, { ...dashboardSummary(options.store), encrypted: encryptionKey() !== null });
         return;
       }
 

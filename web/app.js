@@ -92,6 +92,17 @@ function renderSidebar() {
     <div class="stat ${notYet ? 'danger' : ''}"><b>${notYet}</b><span>not yet</span></div>
     <div class="stat ${blocking ? 'danger' : ''}"><b>${blocking}</b><span>blocking</span></div>
     <div class="stat"><b>${summary ? summary.scans : 0}</b><span>scans</span></div>`;
+
+  // Encryption is server state the page cannot otherwise observe.
+  const encryption = $('#encryption-state');
+  if (encryption) {
+    const sealed = summary ? summary.encrypted === true : false;
+    encryption.textContent = summary ? (sealed ? 'encrypted at rest' : 'plaintext at rest') : 'checking…';
+    encryption.className = sealed ? 'on' : 'off';
+    encryption.title = sealed
+      ? 'SHIPCHECK_KEY is set: artifacts, proofs and shipcheck.db are encrypted at rest'
+      : 'SHIPCHECK_KEY is not set: artifacts, proofs and shipcheck.db are plaintext (0600)';
+  }
 }
 
 /* ----------------------------------------------------------------- hero */

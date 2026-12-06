@@ -14,6 +14,7 @@ import { scanSca } from '../src/scan/sca.js';
 import type { Ecosystem, OsvVuln } from '../src/scan/sca.js';
 import { startServer } from '../src/server/server.js';
 import { getScan, listProjects, openStore, recordScan } from '../src/store/db.js';
+import { rekeyStore } from '../src/rekey.js';
 import { asScanId } from '../src/types.js';
 import type { ScanContext, ScanResult } from '../src/types.js';
 import { envOsvUrl, globToRegExp, scanConfigDefaults, severityRank } from '../src/util.js';
@@ -1382,4 +1383,89 @@ test('SHIPCHECK_KEY encrypts the dashboard database at rest', async () => {
 
   await assert.rejects(withKey(null, async () => openStore(dataDir).db.close()), /encrypted with SHIPCHECK_KEY/);
   await assert.rejects(withKey('wrong-key', async () => openStore(dataDir).db.close()), /wrong SHIPCHECK_KEY/);
+});
+
+test('rekey moves artifacts, proofs and the database to the new key', async () => {
+  const root = await copyFixture();
+  const result = await withKey('old-key', () => scan(root));
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-rekey-'));
+  await withKey('old-key', () => {
+    const store = openStore(dataDir);
+    try {
+      recordScan(store, result);
+    } finally {
+      store.db.close();
+    }
+  });
+
+  const lastScan = path.join(root, '.shipcheck', 'last-scan.json');
+  const before = await fs.readFile(lastScan);
+
+  // A wrong old key is refused before any file is rewritten.
+  await assert.rejects(rekeyStore(root, dataDir, 'not-the-key', 'new-key'), /wrong SHIPCHECK_KEY/);
+  assert.ok((await fs.readFile(lastScan)).equals(before), 'an aborted rotation must not touch files');
+
+  const report = await rekeyStore(root, dataDir, 'old-key', 'new-key');
+  assert.ok(report.rekeyed.some((file) => file.endsWith('last-scan.json')));
+  assert.ok(report.rekeyed.some((file) => file.endsWith('shipcheck.db')));
+  assert.ok(report.rekeyed.some((file) => file.includes(`${path.sep}proofs${path.sep}`)));
+
+  await withKey('new-key', async () => {
+    assert.equal((await readScanArtifact(lastScan))?.findings.length, result.findings.length);
+    const store = openStore(dataDir);
+    try {
+      assert.equal(listProjects(store).length, 1);
+      assert.equal(getScan(store, result.id)?.findings.length, result.findings.length);
+    } finally {
+      store.db.close();
+    }
+  });
+  await assert.rejects(withKey('old-key', () => readScanArtifact(lastScan)), /wrong SHIPCHECK_KEY/);
+
+  // The same command encrypts artifacts that never had a key.
+  const plainRoot = await copyFixture();
+  await scan(plainRoot);
+  const migrated = await rekeyStore(plainRoot, path.join(plainRoot, '.shipcheck'), 'unused', 'plain-key');
+  assert.ok(migrated.encrypted.some((file) => file.endsWith('last-scan.json')));
+  assert.ok(isEncrypted(await fs.readFile(path.join(plainRoot, '.shipcheck', 'last-scan.json'))));
+  assert.ok(migrated.absent.some((file) => file.endsWith('shipcheck.db')));
+});
+
+test('export writes a decrypted copy and the dashboard reports encryption and history', async () => {
+  await withKey('dash-key', async () => {
+    const root = await copyFixture();
+    const result = await scan(root);
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-enc-dash-'));
+    const store = openStore(dataDir);
+    recordScan(store, result);
+    // A distinct id, otherwise INSERT OR REPLACE keeps a single history row.
+    recordScan(store, { ...result, id: asScanId(`${result.id}-2`) });
+
+    // Through the real CLI, so flag parsing is covered too: an envelope in, a
+    // plaintext owner-only copy out.
+    const out = path.join(root, 'exported-scan.json');
+    execFileSync(process.execPath, [path.resolve('dist/src/cli.js'), 'export', root, '--out', out]);
+    const exported = JSON.parse(await fs.readFile(out, 'utf8')) as ScanResult;
+    assert.equal(exported.findings.length, result.findings.length);
+    assert.equal((await fs.stat(out)).mode & 0o777, 0o600, 'a decrypted copy stays owner-only');
+
+    const running = await startServer({ store, host: '127.0.0.1', port: 0 });
+    try {
+      const projects = (await (await fetch(`${running.url}/api/projects`)).json()) as {
+        projects: Array<{ id: string }>;
+      };
+      const detail = (await (
+        await fetch(`${running.url}/api/projects/${projects.projects[0]!.id}`)
+      ).json()) as { latest: ScanResult | null; history: unknown[] };
+      assert.equal(detail.latest?.findings.length, result.findings.length);
+      assert.ok(detail.history.length >= 2, 'history survives the encrypted round-trip');
+      const summary = (await (await fetch(`${running.url}/api/summary`)).json()) as {
+        encrypted: boolean;
+      };
+      assert.equal(summary.encrypted, true);
+    } finally {
+      await running.close();
+      store.db.close();
+    }
+  });
 });

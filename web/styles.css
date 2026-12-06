@@ -135,6 +135,9 @@ a { color: var(--low); }
   width: 6px; height: 6px; border-radius: 50%; background: var(--ship);
   animation: pulse 2.6s infinite;
 }
+#encryption-state { margin-left: auto; font-size: 10px; }
+#encryption-state.on { color: var(--ship); }
+#encryption-state.off { color: var(--muted-2); }
 @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
 
 /* ---------------------------------------------------------------- main */

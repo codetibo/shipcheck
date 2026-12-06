@@ -228,6 +228,33 @@ Files written before the key was set stay readable: plaintext is passed through
 on read and re-encrypted on the next write, so rotating the key in is a scan
 away. Losing the key loses the artifacts — there is no recovery path, by design.
 
+The dashboard footer reports `encrypted at rest` or `plaintext at rest` from the
+key the server was started with, so an operator can see which mode is live
+without inspecting files.
+
+Rotation is one command. Stop the dashboard first: the database must not be open
+while it is rewritten.
+
+```bash
+SHIPCHECK_KEY=<current> SHIPCHECK_NEW_KEY=<new> shipcheck rekey
+```
+
+`rekey` re-encrypts `last-scan.json`, `findings.md`, every harness under
+`proofs/` and `shipcheck.db` under the new key, and encrypts artifacts that were
+still plaintext. Every file is read and authenticated before any is written, so
+a wrong old key aborts with nothing changed. `--data-dir` follows the same
+default as `serve`.
+
+To hand a reviewer or auditor the last scan without handing over the key:
+
+```bash
+SHIPCHECK_KEY=… shipcheck export                     # JSON on stdout
+SHIPCHECK_KEY=… shipcheck export --out audit.json    # owner-only file
+```
+
+The export is plaintext — it quotes the same redacted credentials and source
+excerpts as `findings.md`, so treat the copy as sensitive too.
+
 ---
 
 ## Dashboard
