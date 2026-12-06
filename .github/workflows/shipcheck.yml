@@ -30,6 +30,14 @@ jobs:
       - name: Install
         run: npm ci --no-audit --no-fund
 
+      # shipcheck audits other people's dependencies; it has to audit its own.
+      # Install stays audit-free for speed, so the advisories are checked here.
+      - name: Audit own dependencies
+        run: npm audit --omit=dev --audit-level=moderate
+
+      - name: Check the lockfile matches package.json
+        run: node scripts/check-lockfile.mjs
+
       - name: Build
         run: npm run build
 

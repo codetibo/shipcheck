@@ -478,12 +478,15 @@ Fix applied: took the first option, with one deliberate refinement. `blocking` i
 ```
 
 ```
-[Low] CI installs with `--no-audit` and never runs an advisory scan on shipcheck's own dependencies
-File: .github/workflows/shipcheck.yml:31, .github/workflows/release.yml:40, Dockerfile:8
+[Low] CI installs with `--no-audit` and never runs an advisory scan on shipcheck's own dependencies (fixed after this review)
+File: .github/workflows/shipcheck.yml:31, .github/workflows/release.yml:40, Dockerfile:8 — after the fix: the `Audit own dependencies` steps in both workflows, `.github/dependabot.yml`, and the `--ignore-scripts` install in `action.yml`
 Category: Vulnerable components (A06)
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `run: npm ci --no-audit --no-fund`
 Why it matters: a security tool that audits other people's dependency trees does not audit its own, and the one runtime dependency (`typescript`) is pinned by caret. If `typescript` publishes a malicious or vulnerable release in a 5.x minor, `npm ci --no-audit` installs it in the Action path too (`action.yml:60-70`), with whatever `GITHUB_TOKEN` the workflow holds. There is no `npm audit --omit=dev --audit-level=high` or `osv-scanner` step anywhere.
 Suggested fix: add `npm audit --omit=dev --audit-level=moderate` as a CI step (and keep `--no-audit` only on the hot path), plus a `dependabot.yml`/`renovate` config for `typescript` and `@types/node`. Also consider `npm ci --ignore-scripts` in the Action path.
+
+Fix applied: all three suggestions. The PR gate and the release workflow each run `npm audit --omit=dev --audit-level=moderate` immediately after install — install itself stays `--no-audit` for speed, which is the split the finding asked for, and a release cannot be tagged from a tree whose runtime dependency has a known advisory. `.github/dependabot.yml` asks for weekly npm updates (it covers `typescript` and `@types/node` without naming them, so it keeps up with the dev tools too). The Action's install is `npm ci --ignore-scripts` in both branches (runtime-only and source-checkout), so a compromised tarball's install script does not run inside the consuming workflow; its one dependency is the TypeScript compiler, which has no install script, and `npm run build` still works because bin links are created by npm itself. `Dockerfile` keeps `--no-audit` deliberately: the image build is a packaging step and the audit gate is CI. Verified locally: `npm audit --omit=dev --audit-level=moderate` reports `found 0 vulnerabilities`, exit 0.
 ```
 
 **6.2 Data encryption (at rest / in transit / payload)**
@@ -561,23 +564,28 @@ Note (closure): this finding was conditional on how P1-3 was resolved — "moot 
 ### Phase 8 — Dependency & Build Hygiene
 
 ```
-[Low] Committed lockfile metadata contradicts package.json
-File: package-lock.json:3, 9, 21 vs package.json:3, 27
+[Low] Committed lockfile metadata contradicts package.json (fixed after this review)
+File: package-lock.json:3, 9, 21 vs package.json:3, 27 — after the fix: `scripts/check-lockfile.mjs`, the lockfile step in `.github/workflows/shipcheck.yml`, and `scripts/release.mjs`
 Category: Build hygiene
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   package-lock.json:  "version": "0.1.0"  ...  "engines": { "node": ">=22.5.0" }
   package.json:       "version": "0.1.2"  ...  "engines": { "node": ">=24.0.0" }
 Why it matters: `node:sqlite` is the reason for the `>=24` floor and the lockfile still advertises 22.5, where `node:sqlite` requires `--experimental-sqlite`. A consumer reading the lockfile metadata gets a runtime crash (`ERR_UNKNOWN_BUILTIN_MODULE`) instead of an engine warning. `npm ci` accepts this because the dependency ranges still agree, so the drift is silent and will keep growing with each manual version bump (`scripts/release.mjs` writes `package.json` only, never the lockfile).
 Suggested fix: have `release.mjs` run `npm install --package-lock-only` after bumping, and add a CI check that lockfile `version` matches `package.json`.
-```
+
+Fix applied: by the time of this fix the committed lockfile already agreed (`version` 0.1.2, `packages[""].engines.node` `>=24.0.0`) — it was refreshed when the lint tooling was added, after the review snapshot — so no bytes of it changed here. What was missing is the guarantee, and that is what was added. `scripts/check-lockfile.mjs` compares the top-level `version`, `packages[""].version` and `packages[""].engines.node` against `package.json`, names every mismatch and tells you to run `npm install --package-lock-only`; CI runs it next to the install. `scripts/release.mjs` now runs that command itself after bumping, and the release workflow commits and diff-displays `package-lock.json`, so a release cannot leave it behind. Verified: the check exits 0 on the current tree, and editing the lockfile's version to `0.1.1` makes it exit 1 with `version is "0.1.1", package.json says "0.1.2"`.
 
 ```
-[Low] The CLI reports the wrong version
-File: src/cli.ts:31 vs package.json:3
+[Low] The CLI reports the wrong version (fixed after this review)
+File: src/cli.ts:31 vs package.json:3 — after the fix: `readVersion()` in `src/cli.ts`
 Category: Release hygiene
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `const VERSION = '0.1.0';` while `package.json` says `0.1.2` and the CHANGELOG has a `0.1.2` section.
 Why it matters: `shipcheck --version` is how a user confirms which build produced a verdict; the Action pins whatever `dist/` was committed. A version string that is maintained by hand in two places has already drifted by two releases.
 Suggested fix: read the version from `package.json` at build time (a generated `version.ts` in `prebuild`), or `createRequire(import.meta.url)('../package.json')` — the package already ships `package.json` in its Docker image.
+
+Fix applied: took the `createRequire` option, with the depth made explicit. `readVersion()` resolves `../../package.json` (the compiled `dist/src/cli.js` and the installed `node_modules/shipcheck/dist/src/cli.js` both sit two levels below the package root) and falls back to `../package.json` for a source layout, accepting the result only when `name === 'shipcheck'` and `version` is a string; otherwise it prints `0.0.0-unknown` rather than inventing a release. `package.json` is in the npm tarball by definition, is copied into the Docker image (`COPY --from=build /app/package.json ./package.json`) and is present in the Action's checkout, so the file is always there. Verified: `node dist/src/cli.js --version` prints `0.1.2`, and a new test spawns the CLI and asserts it equals `package.json.version`; the release script bumps `package.json`, so `--version` follows without a second edit.
 ```
 
 ```
@@ -628,7 +636,7 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High), P6-5, P6-6, P6-7, P6-9 and two of the three P7 findings (one Medium, one Low) are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 0 Medium, 5 Low — 5 of 34 open**. P6-3 was referenced by this review (executive summary, A03 and the priority list) without its own numbered block, so it is not part of the 34-finding table; it is fixed here too and does not change those counts.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High), P6-5, P6-6, P6-7, P6-9 and two of the three P7 findings (one Medium, one Low), plus P6-8, P8-1 and P8-2, are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 0 Medium, 2 Low — 2 of 34 open**. P6-3 was referenced by this review (executive summary, A03 and the priority list) without its own numbered block, so it is not part of the 34-finding table; it is fixed here too and does not change those counts.
 
 Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). All three — availability (P2-1), the unauthenticated dashboard (P4-1/P4-2) and the `proven` label (P6-4) — are now closed, so no High remains open.
 
@@ -640,7 +648,7 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | 2 | **Make the server crash-proof and the verdict fail-closed** — P2-1 **done** (URL parsing moved inside the `try`, `clientError` handler, caught handler promise) and P2-2 **done** (async proof children, serialised scans). P6-7 **done** (blocking is computed from all findings and `minSeverity` only hides non-blocking ones). Remaining: surface truncation and skipped-file counts as a scanner `error` (P3) | **S** | Both are small diffs with enormous downside. The one-request DoS was trivially reproducible and is now closed; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
 | 3 | **Stop executing repo-derived code with the CI environment** — **done**: the proof child inherits only `PATH`, `HOME`, temp dirs, locale and Windows shell basics through `proofEnvironment` (`src/prove.ts`); `--no-prove` remains for untrusted checkouts and the “safe to run” claim is gone (P6-3) | **M** | Requires a malicious repository, which is precisely the input a PR security gate accepts. `vm` is documented as not a security boundary and `env: {...process.env}` hands the child every secret the runner holds. Blast radius is CI credentials; likelihood is low but the class of attacker is exactly the one being scanned for. |
 | 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** — all three **done**: P3-2/P3-3 (artifact validation, config problems now named on stderr), P6-4 (`proven` now requires an executed proof, and the label says so) | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
-| 5 | **Fix the publishable surface and the parsers with zero coverage** — P1-3 **done**: the phantom `main`/`types` are gone and the package is documented CLI-only. P7-1 **done** (pnpm, yarn, `globToRegExp`, `ignoreExpired` and config coercion are covered). Remaining: `VERSION`, lockfile metadata (P8-2, P8-1) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
+| 5 | **Fix the publishable surface and the parsers with zero coverage** — P1-3 **done**: the phantom `main`/`types` are gone and the package is documented CLI-only. P7-1 **done** (pnpm, yarn, `globToRegExp`, `ignoreExpired` and config coercion are covered). P8-1/P8-2 **done** (CI checks the lockfile, the release script regenerates it, and `--version` reads `package.json`) | **M** | Blocks any library consumption and hides a whole class of “dependency audit silently skipped” outcomes for pnpm/yarn users. Lower blast radius than 1–4 but it is the difference between a tool that reports honestly on two of the five ecosystems it advertises and one that reports nothing at all. |
 
 ## 7. What's Done Well
 
@@ -722,6 +730,10 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Test suite (after Phase 6 P6-9) | `npm test` | 26 tests, 26 pass (~6.7 s) — permission and redaction assertions added |
 | Proof child environment (after fix) | unit test plus the fixture's three proofs | child env is `PATH`/`HOME`/`TMPDIR`/`LANG` only; `SHIPCHECK_TOKEN`, `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `NODE_OPTIONS` and `NODE_TEST_CONTEXT` are absent; proofs still reach `proven` |
 | Test suite (after P6-3) | `npm test` | 27 tests, 27 pass (~7.1 s) — environment allowlist test added |
+| Own dependency audit (after fix) | `npm audit --omit=dev --audit-level=moderate` | `found 0 vulnerabilities`, exit 0; the same command runs in the PR gate and before a release |
+| Lockfile guard (after fix) | `node scripts/check-lockfile.mjs`, then the lockfile version edited to `0.1.1` | exit 0; then exit 1 with `version is "0.1.1", package.json says "0.1.2"` |
+| CLI version (after fix) | `node dist/src/cli.js --version` | `0.1.2`, equal to `package.json.version` |
+| Test suite (after P6-8/P8-1/P8-2) | `npm test` | 28 tests, 28 pass (~7.2 s) — CLI-version test added |
 | Self-scan after the status fix | `scan . --json`, `report . --check` | SHIP, 0 blocking, score 90, 5 findings, 0 proven; committed `SECURITY.md` still matches after metadata masking |
 | Boolean flags | `serve --help --rescan`, `serve --host 0.0.0.0 --allow-remote` | both parse; neither is treated as a value flag |
 | `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |

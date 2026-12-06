@@ -127,6 +127,11 @@ async function main() {
   pkg.version = version;
   await fs.writeFile(CHANGELOG, released.text, 'utf8');
   await fs.writeFile(PACKAGE, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+  // package-lock.json carries the version and engines too; regenerating the
+  // metadata here is what keeps `scripts/check-lockfile.mjs` green.
+  execFileSync('npm', ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'], {
+    stdio: 'ignore',
+  });
   if (args.notesFile) {
     await fs.mkdir(path.dirname(path.resolve(args.notesFile)), { recursive: true });
     await fs.writeFile(args.notesFile, `${released.notes}\n`, 'utf8');
@@ -136,7 +141,7 @@ async function main() {
   }
 
   console.log(`release: ${current} -> ${version} (${tag})`);
-  console.log('release: wrote CHANGELOG.md and package.json');
+  console.log('release: wrote CHANGELOG.md, package.json and package-lock.json metadata');
 }
 
 main().catch((error) => {

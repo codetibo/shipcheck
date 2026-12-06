@@ -39,6 +39,10 @@ jobs:
       - name: Install
         run: npm ci --no-audit --no-fund
 
+      # Do not tag a release whose own dependency tree has a known advisory.
+      - name: Audit own dependencies
+        run: npm audit --omit=dev --audit-level=moderate
+
       - name: Test
         run: npm test
 
@@ -60,7 +64,7 @@ jobs:
           echo ''
           echo '--- diff ---'
           git --no-pager diff --stat
-          git --no-pager diff -- CHANGELOG.md package.json | head -60
+          git --no-pager diff -- CHANGELOG.md package.json package-lock.json | head -60
           echo ''
           echo '--- release notes ---'
           cat "${RUNNER_TEMP}/notes.md"
@@ -84,7 +88,7 @@ jobs:
         run: |
           git config user.name "shipcheck release"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add CHANGELOG.md package.json dist
+          git add CHANGELOG.md package.json package-lock.json dist
           git commit -m "Release v${VERSION}"
           git tag -a "v${VERSION}" -m "shipcheck ${VERSION}"
           git push origin HEAD:main --follow-tags

@@ -1217,6 +1217,17 @@ test('minSeverity hides findings from reports without unblocking the verdict', a
   );
 });
 
+test('the CLI reports the version from package.json', async () => {
+  const pkg = JSON.parse(await fs.readFile(path.resolve('package.json'), 'utf8')) as {
+    version: string;
+  };
+  const printed = execFileSync(process.execPath, [path.resolve('dist/src/cli.js'), '--version'], {
+    encoding: 'utf8',
+  }).trim();
+  assert.equal(printed, pkg.version, 'a second hand-maintained version string is how --version drifted');
+  assert.notEqual(printed, '0.0.0-unknown', 'the package.json lookup must find this package');
+});
+
 test('proof children inherit a bounded environment instead of the runner secrets', () => {
   const env = proofEnvironment({
     PATH: '/usr/local/bin:/usr/bin',

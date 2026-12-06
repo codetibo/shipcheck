@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import process from 'node:process';
 import { loadConfig, saveConfig, starterConfig, emptyConfig } from './config.js';
@@ -10,7 +11,28 @@ import { renderSecurity, securityReportDrift } from './report/markdown.js';
 import { findProjectIdByPath, openStore, recordScan, } from './store/db.js';
 import { startServer } from './server/server.js';
 import { color, envFlag, envOsvUrl, envPort, parseArgs, plural, SEVERITY_COLOR, severityBar, truncate, validateEnvironment, } from './util.js';
-const VERSION = '0.1.0';
+/**
+ * Read the version from the package that ships this file instead of keeping a
+ * second copy by hand — `--version` drifted two releases behind that way.
+ * The compiled and installed layout is `<root>/dist/src/cli.js`, so the package
+ * is two levels up; a source layout (`node src/cli.ts`) is one. Both depths are
+ * tried and the package name is checked, not just the file's existence.
+ */
+function readVersion() {
+    const require = createRequire(import.meta.url);
+    for (const candidate of ['../../package.json', '../package.json']) {
+        try {
+            const pkg = require(candidate);
+            if (pkg.name === 'shipcheck' && typeof pkg.version === 'string')
+                return pkg.version;
+        }
+        catch {
+            // Wrong depth for this layout; try the next one.
+        }
+    }
+    return '0.0.0-unknown';
+}
+const VERSION = readVersion();
 const SEVERITY_LABEL = {
     critical: 'CRITICAL',
     high: 'HIGH',

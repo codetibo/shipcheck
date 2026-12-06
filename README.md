@@ -279,6 +279,10 @@ That endpoint is deliberately not read from `shipcheck.config.json`: the config
 file belongs to the repository being scanned, and a pull request must not be
 able to aim the scanner's outbound request at an internal host.
 
+shipcheck audits other people's dependencies, so its own CI audits its tree
+(`npm audit --omit=dev --audit-level=moderate`), checks that `package-lock.json`
+agrees with `package.json`, and relies on Dependabot for updates.
+
 This repo gates its own pull requests with the bundled
 [`.github/workflows/shipcheck.yml`](.github/workflows/shipcheck.yml): full
 history on checkout, the action below, and the report freshness check.

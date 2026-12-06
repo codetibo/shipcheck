@@ -62,9 +62,9 @@ runs:
         cd "$GITHUB_ACTION_PATH"
         if [ ! -d node_modules/typescript ]; then
           if [ -f dist/src/cli.js ]; then
-            npm ci --omit=dev --no-audit --no-fund
+            npm ci --omit=dev --ignore-scripts --no-audit --no-fund
           else
-            npm ci --no-audit --no-fund
+            npm ci --ignore-scripts --no-audit --no-fund
             npm run build
           fi
         fi

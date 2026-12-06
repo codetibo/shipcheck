@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # shipcheck ships one runtime dependency (the TypeScript compiler API) and a
+  # handful of dev tools; keep both current instead of finding out from an audit.
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: deps
