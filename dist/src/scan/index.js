@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { loadConfig } from '../config.js';
 import { runProofs } from '../prove.js';
+import { withArtifactLock } from '../store/lock.js';
 import { applyPolicy, computeVerdict } from '../verdict.js';
 import { writeArtifacts } from '../report/markdown.js';
 import { ensureDir, fingerprint, isJsonObject, isSeverity, JsonFileError, jsonObject, readJsonFile, shortId, walkFiles, writeFile, } from '../util.js';
@@ -42,6 +43,10 @@ export async function saveBaseline(root, findings) {
     return target;
 }
 export async function runScan(options) {
+    // The dashboard and the CLI scan the same tree; serialise the artifact writes.
+    return withArtifactLock(path.resolve(options.root), () => runScanLocked(options));
+}
+async function runScanLocked(options) {
     const root = path.resolve(options.root);
     const startedAt = new Date();
     const config = await loadConfig(root, { osvUrl: options.osvUrl });
@@ -229,7 +234,7 @@ function skipped(detail) {
 }
 /** Regenerate the repo artifacts (last-scan.json, findings.md, SECURITY.md). */
 export async function refreshArtifacts(root, result) {
-    await writeArtifacts(path.resolve(root), result);
+    await withArtifactLock(path.resolve(root), () => writeArtifacts(path.resolve(root), result));
 }
 export async function ensureShipcheckDir(root) {
     const dir = path.join(root, '.shipcheck');

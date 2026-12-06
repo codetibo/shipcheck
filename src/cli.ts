@@ -7,6 +7,7 @@ import { loadConfig, saveConfig, starterConfig, emptyConfig } from './config.js'
 import { encryptionKey } from './crypto.js';
 import { runProofs } from './prove.js';
 import { rekeyStore } from './rekey.js';
+import { collectStatus } from './status.js';
 import {
   loadBaseline,
   readScanArtifact,
@@ -103,6 +104,7 @@ function printHelp(): void {
     shipcheck policy [dir]           print the effective policy
     shipcheck export [dir]           write the last scan as plaintext JSON for review
     shipcheck rekey [dir]            re-encrypt artifacts + DB under SHIPCHECK_NEW_KEY
+    shipcheck status [dir]           encryption, lock and artifact state
     shipcheck serve [dir]            local dashboard (default 127.0.0.1:4173)
 
   ${color.bold('Scan options')}
@@ -467,6 +469,79 @@ async function rekeyCommand(root: string, flags: Record<string, string | boolean
   return 0;
 }
 
+/* ----------------------------------------------------------------- status */
+
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function describeArtifact(label: string, file: { path: string; state: string; bytes: number }, root: string): string {
+  if (file.state === 'missing') return `${label} ${color.gray('missing')}`;
+  const relative = path.relative(root, file.path).split(path.sep).join('/');
+  const sealed = file.state === 'encrypted' ? color.green('encrypted') : color.yellow('plaintext');
+  return `${label} ${relative} · ${sealed} · ${formatBytes(file.bytes)}`;
+}
+
+function statusLabel(name: string): string {
+  return color.gray(`${name.padEnd(10)} `);
+}
+
+async function statusCommand(root: string, flags: Record<string, string | boolean>): Promise<number> {
+  const dataDir = typeof flags['data-dir'] === 'string'
+    ? path.resolve(flags['data-dir'])
+    : process.env.SHIPCHECK_DATA_DIR
+      ? path.resolve(process.env.SHIPCHECK_DATA_DIR)
+      : path.join(root, '.shipcheck');
+  const report = await collectStatus(root, dataDir);
+
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return 0;
+  }
+
+  const keyLine = report.keySet
+    ? color.green('SHIPCHECK_KEY set')
+    : report.artifacts.lastScan.state === 'encrypted'
+      ? color.yellow('SHIPCHECK_KEY not set — last scan is encrypted and cannot be read')
+      : color.yellow('SHIPCHECK_KEY not set');
+  const storeLock = report.lock.held
+    ? report.lock.alive
+      ? color.yellow(`held by pid ${report.lock.pid}`)
+      : color.gray(`stale lock from pid ${report.lock.pid ?? 'unknown'}`)
+    : color.green('free');
+  const scanLock = report.scanLock.held && report.scanLock.alive
+    ? color.yellow(`scan running (pid ${report.scanLock.pid})`)
+    : color.green('free');
+
+  console.log('');
+  console.log(`  ${color.bold('shipcheck status')}`);
+  console.log(`  ${statusLabel('root')}${report.root}`);
+  console.log(`  ${statusLabel('encryption')}${keyLine}`);
+  console.log(`  ${statusLabel('store lock')}${storeLock}`);
+  console.log(`  ${statusLabel('scan lock')}${scanLock}`);
+  console.log(`  ${describeArtifact(statusLabel('last scan'), report.artifacts.lastScan, report.root)}`);
+  if (report.lastScan) {
+    console.log(
+      `              ${report.lastScan.verdict} · ${plural(report.lastScan.findings, 'finding')} · finished ${report.lastScan.finishedAt}`,
+    );
+  } else if (report.lastScanError) {
+    console.log(`              ${color.gray(report.lastScanError)}`);
+  }
+  console.log(`  ${describeArtifact(statusLabel('findings'), report.artifacts.findings, report.root)}`);
+  console.log(`  ${describeArtifact(statusLabel('report'), report.artifacts.security, report.root)}`);
+  console.log(`  ${describeArtifact(statusLabel('database'), report.artifacts.database, report.root)}`);
+  console.log(`  ${statusLabel('proofs')}${plural(report.artifacts.proofs, 'harness', 'harnesses')}`);
+  console.log(`  ${statusLabel('baseline')}${report.artifacts.baseline ? 'present' : color.gray('absent')}`);
+  console.log('');
+  if (report.keySet) {
+    console.log(color.gray('  rotate with: SHIPCHECK_KEY=<current> SHIPCHECK_NEW_KEY=<new> shipcheck rekey'));
+  }
+  console.log('');
+  return 0;
+}
+
 /* ------------------------------------------------------------------- init */
 
 async function initCommand(root: string): Promise<number> {
@@ -748,6 +823,8 @@ async function main(): Promise<number> {
       return exportCommand(target, flags);
     case 'rekey':
       return rekeyCommand(target, flags);
+    case 'status':
+      return statusCommand(target, flags);
     case 'policy':
       return policyCommand(target);
     case 'serve':

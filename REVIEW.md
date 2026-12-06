@@ -744,6 +744,43 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Self-scan (after P8-3/P8-4) | `node dist/src/cli.js scan . --json`; `report . --check` | SHIP, 0 blocking, 5 findings, score 90, `stats` has no `linesScanned`; report matches |
 | Self-scan after the status fix | `scan . --json`, `report . --check` | SHIP, 0 blocking, score 90, 5 findings, 0 proven; committed `SECURITY.md` still matches after metadata masking |
 | Boolean flags | `serve --help --rescan`, `serve --host 0.0.0.0 --allow-remote` | both parse; neither is treated as a value flag |
-| `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |
+| Artifact lock (after fix) | foreign `pid 1` lock on `.shipcheck/scan.lock`, then nested calls in one process | scan refuses with `another shipcheck process is scanning …`; nested calls re-enter; the lock is removed afterwards |
+| Status command (after fix) | plaintext scan, keyed scan with and without `SHIPCHECK_KEY`, foreign lock file | states, verdict/finding counts and lock holders reported; the key-less run names the encrypted file instead of failing opaquely |
+| Test suite (after status/locks) | `npm test` | 36 tests, 36 pass — status, lock-refusal and lock-reentrancy tests added |
+| Self-scan (after status/locks) | `node dist/src/cli.js scan . --json`; `report . --check` | SHIP, 0 blocking, 5 findings; report matches after masking |
 
 Not checked / out of scope: WAF and reverse-proxy behaviour, KMS policy, host and network hardening, OSV service availability, and the accuracy of the 14 secret regexes against live provider formats (deliberately not tested against providers).
+
+---
+
+## 7. Post-review status
+
+**Unfixed findings: none.** All 34 table findings are fixed or closed (the last two, P8-3 and P8-4, in `1aaf467`), and P6-3 — referenced by the review without a numbered block — is fixed as well. Running the checks again at this revision:
+
+| Gate | Result |
+|---|---|
+| `npx tsc -p tsconfig.json --noEmit` | exit 0, `noUnusedLocals: true` |
+| `npm run lint` | exit 0 |
+| `npm test` | 36 tests, 36 pass |
+| `node dist/src/cli.js scan . --json` | SHIP, 0 blocking, 5 findings, score 90 |
+| `node dist/src/cli.js report . --check` | matches after run-metadata masking |
+
+Since the findings were closed, five changes were made on request. They are not review findings; they are listed so this review is not read as having audited them:
+
+| Change | What it does | Commits |
+|---|---|---|
+| `SHIPCHECK_KEY` encryption | AES-256-GCM envelopes for `last-scan.json`, `findings.md`, proof harnesses and `shipcheck.db`; `SECURITY.md` stays plaintext | `5f5506e` |
+| `shipcheck rekey` | Re-encrypts artifacts and DB from `SHIPCHECK_KEY` to `SHIPCHECK_NEW_KEY`, read/verify before any write | `2ef6056` |
+| `shipcheck export` | Last scan as plaintext JSON (stdout or `--out`, always `0600`) for reviewers without the key | `2ef6056` |
+| `shipcheck status` | Read-only encryption mode, data-directory and scan lock holders, artifact state; `--json` | `status` commit |
+| Dashboard footer + locks | `encrypted/plaintext at rest`, a `rotate key` hint, a pid lock on encrypted data directories and a `.shipcheck/scan.lock` around scans, proofs and report rewrites | `1b64621`, `status` commit |
+
+Residual limitations that are deliberate rather than unfixed findings:
+
+1. Encryption is opt-in. Without `SHIPCHECK_KEY` the artifacts and database are plaintext at `0600`, which is the documented single-operator default.
+2. `SECURITY.md` and `.shipcheck/baseline.json` are never encrypted: one is the reviewed artifact, the other is fingerprints and ids only.
+3. There is no key recovery and no rotation history — a lost key loses the artifacts.
+4. Plaintext mode takes no data-directory lock, so a plaintext dashboard running through a `rekey` can lose records written after it (encrypted mode refuses with the holder's pid instead).
+5. Locks are advisory and host-local: nothing coordinates a shared data directory over NFS or across containers on different hosts.
+6. The repository artifact lock covers `last-scan.json`, `findings.md`, `SECURITY.md` and proof harnesses. It does not cover `shipcheck.config.json`, which the dashboard's *accept risk* action writes while a concurrent scan may be reading it.
+7. Encrypted proof harnesses are not directly runnable with `node --test`; the recorded command is `shipcheck prove <id>`, which decrypts to a temporary copy.

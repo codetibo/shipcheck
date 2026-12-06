@@ -14,6 +14,8 @@ import { scanSca } from '../src/scan/sca.js';
 import type { Ecosystem, OsvVuln } from '../src/scan/sca.js';
 import { startServer } from '../src/server/server.js';
 import { getScan, listProjects, openStore, recordScan } from '../src/store/db.js';
+import { withArtifactLock } from '../src/store/lock.js';
+import { collectStatus } from '../src/status.js';
 import { rekeyStore } from '../src/rekey.js';
 import { asScanId } from '../src/types.js';
 import type { ScanContext, ScanResult } from '../src/types.js';
@@ -1500,4 +1502,69 @@ test('a live encrypted store blocks openStore and rekey', async () => {
       store.db.close();
     }
   });
+});
+
+test('status reports encryption mode, locks and artifact state', async () => {
+  const root = await copyFixture();
+  const result = await scan(root);
+
+  const plain = await collectStatus(root, path.join(root, '.shipcheck'));
+  assert.equal(plain.keySet, false);
+  assert.equal(plain.artifacts.lastScan.state, 'plaintext');
+  assert.equal(plain.lastScan?.verdict, result.verdict.status);
+  assert.equal(plain.lastScan?.findings, result.findings.length);
+  assert.equal(plain.lock.held, false);
+  assert.equal(plain.scanLock.held, false);
+  assert.ok(plain.artifacts.proofs > 0);
+  assert.equal(plain.artifacts.security.state, 'plaintext');
+
+  const keyed = await copyFixture();
+  await withKey('status-key', () => scan(keyed));
+  await withKey('status-key', async () => {
+    const sealed = await collectStatus(keyed, path.join(keyed, '.shipcheck'));
+    assert.equal(sealed.keySet, true);
+    assert.equal(sealed.artifacts.lastScan.state, 'encrypted');
+    assert.equal(sealed.artifacts.findings.state, 'encrypted');
+    assert.equal(sealed.artifacts.security.state, 'plaintext', 'SECURITY.md stays reviewable');
+    assert.equal(sealed.lastScan?.findings, result.findings.length);
+    assert.equal(sealed.lastScanError, null);
+  });
+  const lockedOut = await collectStatus(keyed, path.join(keyed, '.shipcheck'));
+  assert.match(lockedOut.lastScanError ?? '', /encrypted with SHIPCHECK_KEY/);
+  assert.equal(lockedOut.lastScan, null);
+
+  // Foreign holders are visible without taking either lock.
+  const lockDir = path.join(keyed, '.shipcheck');
+  await fs.writeFile(path.join(lockDir, 'scan.lock'), `${JSON.stringify({ pid: 1 })}\n`, { mode: 0o600 });
+  const scanHolder = await collectStatus(keyed, lockDir);
+  assert.equal(scanHolder.scanLock.held, true);
+  assert.equal(scanHolder.scanLock.pid, 1);
+  assert.equal(scanHolder.scanLock.alive, true);
+  await fs.rm(path.join(lockDir, 'scan.lock'));
+});
+
+test('an artifact lock held by another process stops a scan until it clears', async () => {
+  const root = await copyFixture();
+  await fs.mkdir(path.join(root, '.shipcheck'), { recursive: true });
+  const lockFile = path.join(root, '.shipcheck', 'scan.lock');
+  await fs.writeFile(lockFile, `${JSON.stringify({ pid: 1 })}\n`, { mode: 0o600 });
+  await assert.rejects(
+    withArtifactLock(root, async () => undefined, 50),
+    /another shipcheck process is scanning/,
+  );
+
+  await fs.rm(lockFile);
+  // Nested calls in one process are re-entrant and release only at the end.
+  const seen: string[] = [];
+  await withArtifactLock(root, async () => {
+    seen.push('outer');
+    await withArtifactLock(root, async () => {
+      seen.push('inner');
+    });
+    await withArtifactLock(root, async () => {
+      seen.push('after-inner');
+    });
+  });
+  assert.deepEqual(seen, ['outer', 'inner', 'after-inner']);
+  assert.equal((await collectStatus(root, path.join(root, '.shipcheck'))).scanLock.held, false);
 });

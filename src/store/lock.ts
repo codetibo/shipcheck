@@ -15,6 +15,118 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const LOCK_FILE = 'shipcheck.lock';
+const ARTIFACT_LOCK = 'scan.lock';
+
+/** Per-root nesting depth in this process, so a scan that proves does not release early. */
+const artifactDepth = new Map<string, number>();
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function readLockFile(file: string): { pid: number | null; since: string | null } {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { pid?: unknown; since?: unknown };
+    return {
+      pid: typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) ? parsed.pid : null,
+      since: typeof parsed.since === 'string' ? parsed.since : null,
+    };
+  } catch {
+    return { pid: null, since: null };
+  }
+}
+
+/**
+ * Serialise writers of a repository's `.shipcheck` artifacts (scan, prove,
+ * report) across processes. Both the CLI and the dashboard scan the same files,
+ * so without this a dashboard rescan and a CI scan can interleave `last-scan`,
+ * `findings.md` and `SECURITY.md`.
+ *
+ * The caller may already hold the lock in this process (a scan that runs
+ * proofs): nesting is counted, and only the outermost call removes the file.
+ */
+export async function withArtifactLock<T>(
+  root: string,
+  run: () => Promise<T>,
+  waitMs = 30_000,
+): Promise<T> {
+  const file = path.join(root, '.shipcheck', ARTIFACT_LOCK);
+  const nested = artifactDepth.get(file) ?? 0;
+  if (nested > 0) {
+    artifactDepth.set(file, nested + 1);
+    try {
+      return await run();
+    } finally {
+      artifactDepth.set(file, nested);
+    }
+  }
+
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const started = Date.now();
+  for (;;) {
+    try {
+      fs.writeFileSync(file, `${JSON.stringify({ pid: process.pid, since: new Date().toISOString() })}\n`, {
+        mode: 0o600,
+        flag: 'wx',
+      });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const { pid } = readLockFile(file);
+      if (pid === process.pid) break; // a lock this process already owns
+      if (pid !== null && isAlive(pid)) {
+        if (Date.now() - started >= waitMs) {
+          throw new Error(`another shipcheck process is scanning ${root} (pid ${pid}); try again when it finishes`);
+        }
+        await sleep(250);
+        continue;
+      }
+      try {
+        fs.unlinkSync(file);
+      } catch {
+        /* another process removed the stale lock first */
+      }
+    }
+  }
+
+  artifactDepth.set(file, 1);
+  try {
+    return await run();
+  } finally {
+    artifactDepth.delete(file);
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+/** Read (never take) the artifact lock that a running scan holds. */
+export function artifactLockStatus(root: string): LockStatus {
+  const file = path.join(root, '.shipcheck', ARTIFACT_LOCK);
+  if (!fs.existsSync(file)) return { path: file, held: false, pid: null, alive: false, since: null };
+  const { pid, since } = readLockFile(file);
+  return { path: file, held: true, pid, alive: pid !== null && isAlive(pid), since };
+}
+
+export interface LockStatus {
+  path: string;
+  /** The lock file exists, so some process owns (or owned) the directory. */
+  held: boolean;
+  pid: number | null;
+  /** Whether a lock exists and its pid is still running. */
+  alive: boolean;
+  since: string | null;
+}
+
+/** Read the lock without taking it, for `shipcheck status`. */
+export function storeLockStatus(dataDir: string): LockStatus {
+  const file = path.join(dataDir, LOCK_FILE);
+  if (!fs.existsSync(file)) return { path: file, held: false, pid: null, alive: false, since: null };
+  const { pid, since } = readLockFile(file);
+  return { path: file, held: true, pid, alive: pid !== null && isAlive(pid), since };
+}
 
 function readPid(file: string): number | null {
   try {

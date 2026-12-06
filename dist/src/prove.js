@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { encryptionKey, encrypt } from './crypto.js';
+import { withArtifactLock } from './store/lock.js';
 import { ensureDir, truncate, writePrivateFile } from './util.js';
 /**
  * Turning findings into proofs.
@@ -255,6 +256,10 @@ function runNodeTest(proofPath, cwd, env) {
     });
 }
 export async function runProofs(root, findings, candidates, log) {
+    // Harness files live next to the scan artifacts; take the same repo lock.
+    return withArtifactLock(path.resolve(root), () => runProofsLocked(root, findings, candidates, log));
+}
+async function runProofsLocked(root, findings, candidates, log) {
     const summary = { attempted: 0, proven: 0, failed: 0 };
     if (candidates.length === 0)
         return summary;

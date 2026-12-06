@@ -102,6 +102,15 @@ function renderSidebar() {
     encryption.title = sealed
       ? 'SHIPCHECK_KEY is set: artifacts, proofs and shipcheck.db are encrypted at rest'
       : 'SHIPCHECK_KEY is not set: artifacts, proofs and shipcheck.db are plaintext (0600)';
+
+    // Rotation is only possible while this dashboard is not holding the database.
+    const rotation = $('#rotation-hint');
+    if (rotation) {
+      rotation.hidden = !sealed;
+      rotation.title = sealed
+        ? 'Stop this dashboard, then run: SHIPCHECK_KEY=<current> SHIPCHECK_NEW_KEY=<new> shipcheck rekey'
+        : '';
+    }
   }
 }
 

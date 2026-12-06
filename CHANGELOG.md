@@ -25,6 +25,13 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 - An encrypted data directory is guarded by a pid lock, so `rekey` refuses while
   a dashboard has the database open instead of racing its flush, and two
   encrypted processes cannot overwrite each other. Stale locks are taken over.
+- `shipcheck status` reports encryption mode, both locks and the artifact state
+  (`--json` for scripts) without taking a lock.
+- Scans, proofs and report rewrites take a repository lock
+  (`.shipcheck/scan.lock`), so a dashboard rescan and a CLI scan serialize
+  instead of racing `last-scan.json`, `findings.md` and `SECURITY.md`.
+- The dashboard footer shows a `rotate key` hint with the `rekey` command when
+  encryption is enabled.
 
 ### Changed
 

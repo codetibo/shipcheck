@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { encryptionKey, encrypt } from './crypto.js';
+import { withArtifactLock } from './store/lock.js';
 import type { Finding, ProofCandidate, ProofKind } from './types.js';
 import { ensureDir, truncate, writePrivateFile } from './util.js';
 
@@ -283,6 +284,16 @@ export interface ProofRunSummary {
 }
 
 export async function runProofs(
+  root: string,
+  findings: Finding[],
+  candidates: ProofCandidate[],
+  log: (message: string) => void,
+): Promise<ProofRunSummary> {
+  // Harness files live next to the scan artifacts; take the same repo lock.
+  return withArtifactLock(path.resolve(root), () => runProofsLocked(root, findings, candidates, log));
+}
+
+async function runProofsLocked(
   root: string,
   findings: Finding[],
   candidates: ProofCandidate[],

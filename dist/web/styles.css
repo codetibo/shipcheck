@@ -138,6 +138,8 @@ a { color: var(--low); }
 #encryption-state { margin-left: auto; font-size: 10px; }
 #encryption-state.on { color: var(--ship); }
 #encryption-state.off { color: var(--muted-2); }
+#rotation-hint { font-size: 10px; color: var(--muted-2); cursor: help; text-decoration: underline dotted; }
+#rotation-hint[hidden] { display: none; }
 @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
 
 /* ---------------------------------------------------------------- main */

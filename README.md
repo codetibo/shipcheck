@@ -257,6 +257,19 @@ SHIPCHECK_KEY=… shipcheck export --out audit.json    # owner-only file
 The export is plaintext — it quotes the same redacted credentials and source
 excerpts as `findings.md`, so treat the copy as sensitive too.
 
+`shipcheck status` is the read-only overview: whether the key is set, what is
+actually on disk (encrypted, plaintext, missing), which process holds the data
+directory or a scan, and the last verdict. It takes neither lock, so it is safe
+to run next to a dashboard, and `--json` prints the same report for scripts.
+
+Scans, proofs and report rewrites take a repository lock
+(`.shipcheck/scan.lock`), so a dashboard rescan and a CLI scan serialize instead
+of interleaving `last-scan.json`, `findings.md` and `SECURITY.md`. A second
+process waits up to 30 seconds for the first to finish, then fails with
+`another shipcheck process is scanning <dir> (pid N)`. A lock left by a dead
+process is taken over, and nested work inside one process (a scan that runs
+proofs) is re-entrant.
+
 ---
 
 ## Dashboard
@@ -273,6 +286,8 @@ npx shipcheck serve --port 4173
 - one-click **accept risk**, which writes an ignore rule with your reason into
   `shipcheck.config.json` and rescans
 - rescan button per project
+- footer state: `encrypted at rest` or `plaintext at rest`, plus a `rotate key`
+  hint (with the exact `rekey` command) when encryption is on
 
 It binds to `127.0.0.1` by default and stores data in SQLite
 (`node:sqlite`, no extra services). A non-loopback bind requires both
@@ -411,6 +426,9 @@ shipcheck report [dir]        regenerate SECURITY.md + findings.md
 shipcheck report --check      fail when the committed report is stale
 shipcheck init [dir]          write shipcheck.config.json
 shipcheck policy [dir]        print the effective policy
+shipcheck status [dir]        encryption, locks and artifact state (`--json`)
+shipcheck export [dir]        last scan as plaintext JSON, for review
+shipcheck rekey [dir]         move artifacts + DB to SHIPCHECK_NEW_KEY
 shipcheck serve [dir]         dashboard
 ```
 
