@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { decryptFileBytes, encryptionKey, isEncrypted, writeProtectedSync } from '../crypto.js';
+import { claimStoreLock } from './lock.js';
 import { asProjectId, asScanId } from '../types.js';
 import type { ProjectId, ScanId, ScanResult, VerdictStatus } from '../types.js';
 import { fingerprint } from '../util.js';
@@ -72,6 +73,11 @@ export function openStore(dataDir: string): Store {
   const file = path.join(dataDir, 'shipcheck.db');
   const passphrase = encryptionKey();
   const exists = fs.existsSync(file);
+
+  // The encrypted workflow keeps the live database in a temporary copy and
+  // flushes it back, which assumes one process. Plaintext mode keeps SQLite's
+  // own concurrency and takes no lock.
+  if (passphrase) claimStoreLock(dataDir);
 
   if (!passphrase && exists && startsEncrypted(file)) {
     throw new Error(`${file}: encrypted with SHIPCHECK_KEY; set it to open the dashboard database`);

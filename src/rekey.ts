@@ -7,9 +7,11 @@
  * with the new key, which makes this a one-command migration too.
  */
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { CryptoError, decrypt, encrypt, isEncrypted } from './crypto.js';
+import { claimStoreLock } from './store/lock.js';
 
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'latin1');
 
@@ -45,6 +47,10 @@ export async function rekeyStore(
     ...(await listDir(path.join(shipcheckDir, 'proofs'))),
     path.join(dataDir, 'shipcheck.db'),
   ];
+
+  // Refuse while an encrypted dashboard (or another scan) is holding the data
+  // directory: it would flush its old-key snapshot over the rotated one.
+  if (existsSync(path.join(dataDir, 'shipcheck.db'))) claimStoreLock(dataDir);
 
   const report: RekeyReport = { rekeyed: [], encrypted: [], absent: [] };
   const planned: Array<{ file: string; sealed: Buffer; wasEncrypted: boolean }> = [];

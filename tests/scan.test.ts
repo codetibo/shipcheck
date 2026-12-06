@@ -1469,3 +1469,35 @@ test('export writes a decrypted copy and the dashboard reports encryption and hi
     }
   });
 });
+
+test('a live encrypted store blocks openStore and rekey', async () => {
+  const root = await copyFixture();
+  const result = await withKey('lock-key', () => scan(root));
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-lock-'));
+  await withKey('lock-key', () => {
+    const store = openStore(dataDir);
+    try {
+      recordScan(store, result);
+    } finally {
+      store.db.close();
+    }
+  });
+
+  // Stand in for a dashboard process that still has the database open.
+  const lockFile = path.join(dataDir, 'shipcheck.lock');
+  await fs.writeFile(lockFile, `${JSON.stringify({ pid: 1 })}\n`, { mode: 0o600 });
+  await assert.rejects(withKey('lock-key', async () => openStore(dataDir).db.close()), /in use by pid 1/);
+  await assert.rejects(rekeyStore(root, dataDir, 'lock-key', 'next-key'), /in use by pid 1/);
+
+  // The same process may rotate after recording, and the new key opens it.
+  await fs.rm(lockFile);
+  await rekeyStore(root, dataDir, 'lock-key', 'next-key');
+  await withKey('next-key', async () => {
+    const store = openStore(dataDir);
+    try {
+      assert.equal(listProjects(store).length, 1);
+    } finally {
+      store.db.close();
+    }
+  });
+});

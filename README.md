@@ -232,8 +232,10 @@ The dashboard footer reports `encrypted at rest` or `plaintext at rest` from the
 key the server was started with, so an operator can see which mode is live
 without inspecting files.
 
-Rotation is one command. Stop the dashboard first: the database must not be open
-while it is rewritten.
+Rotation is one command. An encrypted process holds a pid lock on the data
+directory (`shipcheck.lock`), so `rekey` refuses while a dashboard has the
+database open — `… is in use by pid N; stop that process and retry` — instead of
+racing its snapshot. A lock left by a dead process is taken over automatically.
 
 ```bash
 SHIPCHECK_KEY=<current> SHIPCHECK_NEW_KEY=<new> shipcheck rekey

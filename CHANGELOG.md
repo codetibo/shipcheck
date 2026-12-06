@@ -22,6 +22,9 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
   as an owner-only file) for a reviewer who should not need the key.
 - The dashboard reports `encrypted at rest` / `plaintext at rest` in the footer
   from the key the server was started with.
+- An encrypted data directory is guarded by a pid lock, so `rekey` refuses while
+  a dashboard has the database open instead of racing its flush, and two
+  encrypted processes cannot overwrite each other. Stale locks are taken over.
 
 ### Changed
 
