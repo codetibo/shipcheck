@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { ensureDir, severityRank, sortBySeverity, writeFile, writePrivateFile } from '../util.js';
+import { ensureDir, sortBySeverity, writeFile, writePrivateFile } from '../util.js';
 const SEVERITY_LABEL = {
     critical: 'CRITICAL',
     high: 'HIGH',
@@ -248,22 +248,4 @@ export async function writeArtifacts(root, result) {
     await writePrivateFile(path.join(dir, 'last-scan.json'), `${JSON.stringify(result, null, 2)}\n`);
     await writePrivateFile(path.join(dir, 'findings.md'), renderFindings(result));
     await writeFile(path.join(root, 'SECURITY.md'), renderSecurity(result));
-}
-export function findingsBySeverity(findings) {
-    const out = {
-        critical: [],
-        high: [],
-        medium: [],
-        low: [],
-        info: [],
-    };
-    for (const finding of findings)
-        out[finding.severity].push(finding);
-    return out;
-}
-export function describeLocation(finding) {
-    return locationOf(finding);
-}
-export function orderBySeverity(findings) {
-    return [...findings].sort((a, b) => severityRank[a.severity] - severityRank[b.severity] || (a.file ?? '').localeCompare(b.file ?? ''));
 }

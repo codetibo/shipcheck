@@ -578,7 +578,6 @@ export function scanConfigDefaults() {
         iac: true,
         maxFileSizeKb: 512,
         maxFiles: 20000,
-        secretFiles: [],
         gitHistory: true,
         osvApiUrl: 'https://api.osv.dev',
     };

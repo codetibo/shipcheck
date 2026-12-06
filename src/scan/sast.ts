@@ -195,17 +195,6 @@ const HTTP_CALLEE = /^(?:fetch|get|post|put|patch|delete|request|axios|httpReque
 
 const SKIP_EXTS = new Set(['.json', '.md', '.mdx', '.css', '.scss', '.less', '.html', '.txt', '.lock']);
 const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts']);
-const GLOBALS = new Set([
-  'Object', 'String', 'Number', 'Boolean', 'JSON', 'Math', 'Array', 'Promise', 'Date',
-  'Error', 'RegExp', 'Symbol', 'Map', 'Set', 'WeakMap', 'WeakSet', 'BigInt', 'Intl',
-  'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'decodeURI', 'decodeURIComponent',
-  'encodeURI', 'encodeURIComponent', 'undefined', 'null', 'true', 'false', 'this',
-  'require', 'module', 'exports', 'console', 'process', 'globalThis', 'window', 'document',
-  'await', 'async', 'function', 'return', 'new', 'typeof', 'instanceof', 'void', 'delete',
-  'in', 'of', 'for', 'if', 'else', 'while', 'switch', 'case', 'try', 'catch', 'finally',
-  'throw', 'class', 'const', 'let', 'var', 'import', 'export', 'from', 'default', 'extends',
-]);
-
 interface Hit {
   ruleId: RuleId;
   node: ts.Node;
@@ -902,5 +891,3 @@ export async function scanSast(ctx: ScanContext): Promise<ScannerResult> {
     proofCandidates: candidates,
   };
 }
-
-export { RULES as SAST_RULES };

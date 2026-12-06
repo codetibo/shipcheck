@@ -46,6 +46,11 @@ jobs:
       - name: Test
         run: npm test
 
+      # `npm test` rebuilds dist, so a stale committed build would otherwise be
+      # committed by the release step below, hiding the drift it was meant to catch.
+      - name: Check the committed build is current
+        run: git diff --exit-code -- dist
+
       - name: Prepare the release
         id: prepare
         shell: bash

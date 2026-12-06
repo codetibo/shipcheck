@@ -15,7 +15,7 @@ import { startServer } from '../src/server/server.js';
 import { openStore, recordScan } from '../src/store/db.js';
 import { asScanId } from '../src/types.js';
 import type { ScanContext, ScanResult } from '../src/types.js';
-import { envOsvUrl, globToRegExp, scanConfigDefaults } from '../src/util.js';
+import { envOsvUrl, globToRegExp, scanConfigDefaults, severityRank } from '../src/util.js';
 
 const FIXTURE = path.resolve('tests/fixtures/vulnerable-app');
 
@@ -92,6 +92,16 @@ test('scan finds the fixture vulnerabilities, proves the SAST sinks and writes a
   const json = JSON.parse(await fs.readFile(path.join(root, '.shipcheck', 'last-scan.json'), 'utf8')) as ScanResult;
   assert.equal(json.schemaVersion, 1);
   assert.equal(json.verdict.status, 'NOT YET');
+
+  // Policy is applied in place, so the serialized findings are in severity order
+  // rather than scanner order (the renderers used to re-sort on their own).
+  const ranks = result.findings.map((finding) => severityRank[finding.severity]);
+  assert.deepEqual([...ranks].sort((a, b) => a - b), ranks, 'findings should be in severity order');
+  assert.deepEqual(
+    json.findings.map((finding) => finding.ruleId),
+    result.findings.map((finding) => finding.ruleId),
+    'last-scan.json should keep the severity order',
+  );
 
   const proofs = await fs.readdir(path.join(root, '.shipcheck', 'proofs'));
   assert.ok(proofs.length >= 3, 'expected proof harnesses on disk');

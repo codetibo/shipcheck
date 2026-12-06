@@ -1,5 +1,5 @@
 import { evaluateIgnore } from './config.js';
-import { severityRank, sortBySeverity } from './util.js';
+import { severityRank } from './util.js';
 const SEVERITY_WEIGHT = {
     critical: 25,
     high: 10,
@@ -37,7 +37,9 @@ export function applyPolicy(raw, config, baseline, baselineEnabled) {
         finding.baseline = Boolean(baselineEnabled && baseline && baseline.has(finding.id));
         finding.blocking = isBlocking(finding, config);
     }
-    return sortBySeverity(raw);
+    // Sort in place: callers reported `result.findings` in scanner order while the
+    // reports re-sorted, so severity order never reached last-scan.json.
+    raw.sort((a, b) => severityRank[a.severity] - severityRank[b.severity]);
 }
 export function computeVerdict(input) {
     const { findings, config, scanners } = input;

@@ -265,7 +265,6 @@ function findLineMatches(line: string): SecretMatch[] {
 }
 
 export async function scanSecrets(ctx: ScanContext): Promise<ScannerResult> {
-  const started = Date.now();
   const files = await ctx.files();
   const tracked = trackedFiles(ctx.root);
   const findings: Finding[] = [];

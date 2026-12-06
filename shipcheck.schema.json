@@ -26,11 +26,6 @@
         "iac": { "type": "boolean", "default": true },
         "maxFileSizeKb": { "type": "number", "minimum": 1, "default": 512 },
         "maxFiles": { "type": "number", "minimum": 1, "default": 20000 },
-        "secretFiles": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Extra glob patterns that should always be scanned for credentials."
-        },
         "gitHistory": {
           "type": "boolean",
           "default": true,

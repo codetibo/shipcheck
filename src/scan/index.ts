@@ -80,10 +80,6 @@ export async function runScan(options: ScanOptions): Promise<ScanResult> {
   const config = await loadConfig(root, { osvUrl: options.osvUrl });
   if (options.history === false) config.scan.gitHistory = false;
 
-  const log = (message: string) => {
-    if (!options.only && !options.log) return;
-    options.log(message);
-  };
   const progress = (message: string) => {
     options.onProgress?.(message);
   };
@@ -217,7 +213,6 @@ export async function runScan(options: ScanOptions): Promise<ScanResult> {
     filesScanned: index.files.length,
     filesSkipped: index.skipped,
     bytesScanned: index.files.reduce((total, file) => total + file.size, 0),
-    linesScanned: 0,
   };
 
   const verdict = computeVerdict({

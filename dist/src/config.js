@@ -57,7 +57,6 @@ async function detectProjectName(root) {
 function readScanSetting(scan, key, value) {
     switch (key) {
         case 'ignore':
-        case 'secretFiles':
             if (Array.isArray(value)) {
                 scan[key] = value.filter((entry) => typeof entry === 'string');
             }
@@ -329,7 +328,6 @@ export function starterConfig(project) {
             iac: true,
             maxFileSizeKb: 512,
             maxFiles: 20000,
-            secretFiles: [],
             gitHistory: true,
             osvApiUrl: 'https://api.osv.dev',
         },

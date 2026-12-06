@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { Finding, ScanResult, Severity } from '../types.js';
-import { ensureDir, severityRank, sortBySeverity, writeFile, writePrivateFile } from '../util.js';
+import { ensureDir, sortBySeverity, writeFile, writePrivateFile } from '../util.js';
 
 const SEVERITY_LABEL: Record<Severity, string> = {
   critical: 'CRITICAL',
@@ -295,26 +295,4 @@ export async function writeArtifacts(root: string, result: ScanResult): Promise<
   await writePrivateFile(path.join(dir, 'last-scan.json'), `${JSON.stringify(result, null, 2)}\n`);
   await writePrivateFile(path.join(dir, 'findings.md'), renderFindings(result));
   await writeFile(path.join(root, 'SECURITY.md'), renderSecurity(result));
-}
-
-export function findingsBySeverity(findings: Finding[]): Record<Severity, Finding[]> {
-  const out: Record<Severity, Finding[]> = {
-    critical: [],
-    high: [],
-    medium: [],
-    low: [],
-    info: [],
-  };
-  for (const finding of findings) out[finding.severity].push(finding);
-  return out;
-}
-
-export function describeLocation(finding: Finding): string {
-  return locationOf(finding);
-}
-
-export function orderBySeverity(findings: Finding[]): Finding[] {
-  return [...findings].sort(
-    (a, b) => severityRank[a.severity] - severityRank[b.severity] || (a.file ?? '').localeCompare(b.file ?? ''),
-  );
 }

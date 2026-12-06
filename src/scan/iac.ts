@@ -294,5 +294,3 @@ export async function scanIac(ctx: ScanContext): Promise<ScannerResult> {
     stats: {},
   };
 }
-
-export const CONFIG_RULES = RULES;

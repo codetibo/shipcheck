@@ -210,7 +210,6 @@ function findLineMatches(line) {
     return out;
 }
 export async function scanSecrets(ctx) {
-    const started = Date.now();
     const files = await ctx.files();
     const tracked = trackedFiles(ctx.root);
     const findings = [];

@@ -8,7 +8,7 @@ import type {
   VerdictReason,
 } from './types.js';
 import { evaluateIgnore } from './config.js';
-import { severityRank, sortBySeverity } from './util.js';
+import { severityRank } from './util.js';
 
 const SEVERITY_WEIGHT: Record<Severity, number> = {
   critical: 25,
@@ -33,7 +33,7 @@ export function applyPolicy(
   config: ResolvedConfig,
   baseline: Set<string> | null,
   baselineEnabled: boolean,
-): Finding[] {
+): void {
   for (const finding of raw) {
     const ignore = evaluateIgnore(config.policy, finding);
     if (ignore.ignored) {
@@ -48,7 +48,9 @@ export function applyPolicy(
     finding.baseline = Boolean(baselineEnabled && baseline && baseline.has(finding.id));
     finding.blocking = isBlocking(finding, config);
   }
-  return sortBySeverity(raw);
+  // Sort in place: callers reported `result.findings` in scanner order while the
+  // reports re-sorted, so severity order never reached last-scan.json.
+  raw.sort((a, b) => severityRank[a.severity] - severityRank[b.severity]);
 }
 
 export interface VerdictInput {

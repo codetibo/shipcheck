@@ -183,7 +183,6 @@ export interface ScanStats {
   filesScanned: number;
   filesSkipped: number;
   bytesScanned: number;
-  linesScanned: number;
 }
 
 export interface ScanResult {
@@ -281,8 +280,6 @@ export interface ScanConfig {
   iac: boolean;
   maxFileSizeKb: number;
   maxFiles: number;
-  /** Additional glob patterns treated as secret-bearing files. */
-  secretFiles: string[];
   /** Scan committed history for credentials that were later removed. */
   gitHistory: boolean;
   /** OSV API base URL, overridable for air-gapped mirrors. */

@@ -268,4 +268,3 @@ export async function scanIac(ctx) {
         stats: {},
     };
 }
-export const CONFIG_RULES = RULES;

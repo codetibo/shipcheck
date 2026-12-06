@@ -589,25 +589,29 @@ Fix applied: took the `createRequire` option, with the depth made explicit. `rea
 ```
 
 ```
-[Low] Dead configuration option, dead statistic, dead code
-File: src/config.ts:104-106 + src/types.ts:261 (secretFiles); src/scan/index.ts:202 (linesScanned); src/scan/index.ts:65-69 (unused `log`); src/verdict.ts:31-56 (return value discarded at src/scan/index.ts:179, 196 and src/cli.ts:254); src/scan/sast.ts:906 / src/scan/iac.ts:298 (`SAST_RULES`/`CONFIG_RULES` exports); src/report/markdown.ts:298-316 (`findingsBySeverity`, `describeLocation`, `orderBySeverity`)
+[Low] Dead configuration option, dead statistic, dead code (fixed after this review)
+File: src/config.ts:104-106 + src/types.ts:261 (secretFiles); src/scan/index.ts:202 (linesScanned); src/scan/index.ts:65-69 (unused `log`); src/verdict.ts:31-56 (return value discarded at src/scan/index.ts:179, 196 and src/cli.ts:254); src/scan/sast.ts:906 / src/scan/iac.ts:298 (`SAST_RULES`/`CONFIG_RULES` exports); src/report/markdown.ts:298-316 (`findingsBySeverity`, `describeLocation`, `orderBySeverity`) — after the fix: `ScanConfig`/`ScanStats` in `src/types.ts`, `applyPolicy` in `src/verdict.ts`, `runScan` in `src/scan/index.ts`, and `noUnusedLocals` in `tsconfig.json`
 Category: Maintainability
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   if (Array.isArray(raw.scan?.secretFiles)) { scan.secretFiles = raw.scan.secretFiles.filter(...); }   // never read anywhere
   linesScanned: 0,                                                                                   // always zero
   applyPolicy(findings, config, ...);                                                                 // sorted copy thrown away
 Why it matters: `secretFiles` is in the JSON schema, in `types.ts`, in `starterConfig`, and in `scanConfigDefaults` — and no scanner uses it. A user who adds a path there to force-scan a file gets no effect and no error. `linesScanned` renders in no report. The `applyPolicy` return value is a sorted array that three call sites discard, so `result.findings` in `last-scan.json` is in scanner order while the docs imply severity order (the renderers re-sort, so it is latent rather than visible). `noUnusedLocals: false` is why the dead `log` closure survived.
 Suggested fix: delete `secretFiles` and `linesScanned` (or implement them), drop the discarded return type from `applyPolicy` (make it `void`, or actually sort in place), remove unused exports, turn `noUnusedLocals` on, and let `ts-prune` run in CI.
-```
+
+Fix applied: took the delete option everywhere, because each one promised a behaviour that did not exist and implementing them would be new features. `secretFiles` is gone from `ScanConfig`, the config reader, both default sets and `shipcheck.schema.json` (a repository that still sets it loses nothing — it never had an effect). `linesScanned` is gone from `ScanStats` and the scan result (it was `0` unconditionally). The unused `log` closure in `runScan` is removed; it also contained a latent crash (`if (!options.only && !options.log) return;` then `options.log(message)`) that no test could reach because nothing called it. `SAST_RULES`, `CONFIG_RULES`, `findingsBySeverity`, `describeLocation` and `orderBySeverity` are removed — all were exported and referenced nowhere, including the tests. `applyPolicy` now returns `void` and sorts the finding array in place (stable sort on `severityRank`), which is what the three discarding call sites assumed, so `last-scan.json` carries severity order instead of scanner order. `noUnusedLocals` is `true`; it immediately surfaced four more dead items, all removed: an unused `severityRank` import in `src/report/markdown.ts`, an unused `GLOBALS` set in `src/scan/sast.ts`, an unused `started` timestamp in `src/scan/secrets.ts`, and an unused `process` import in `src/server/server.ts`. `ts-prune` was not added: it would be a new dev dependency (with its own tree to audit) to detect unused *exports*, and this review found them by grep; `noUnusedLocals` now catches the locals class mechanically. The severity ordering is pinned by the fixture test, which asserts both `result.findings` and the serialized `last-scan.json` are in non-decreasing severity rank.
 
 ```
-[Low] `dist/` is committed (intentional) but its provenance rests on one CI step
-File: .github/workflows/shipcheck.yml:36-37, action.yml:60-70
+[Low] `dist/` is committed (intentional) but its provenance rests on one CI step (fixed after this review)
+File: .github/workflows/shipcheck.yml:36-37, action.yml:60-70 — after the fix: the `Check the committed build is current` step in `.github/workflows/release.yml`
 Category: Supply-chain integrity
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `run: git diff --exit-code -- dist`
 Why it matters: not a defect — the check is the right control, and it worked (I ran `npm test`, which rebuilds `dist/`, and `git status` was clean afterwards, so the committed output does match the source). Worth noting because the Action path executes `dist/` without rebuilding (`action.yml`), so this diff check is the only thing preventing the published artifact from diverging from reviewable source. It runs only on `pull_request`, not on `push` to `main` or on tag.
 Suggested fix: also run the diff check in `release.yml` before tagging (it currently only runs `npm test`, which would rebuild and then commit `dist`, masking the drift).
-```
+
+Fix applied: added `git diff --exit-code -- dist` to the release workflow, right after `npm test` and before the release script, with a comment explaining why order matters — `npm test` rebuilds `dist/`, so a stale committed build is otherwise staged and committed by the subsequent `git add ... dist`, which is exactly the drift the check exists to catch. The release now fails before tagging if the committed `dist/` did not match the source it was built from, and the tag/commit/push steps only run after it passes. This is a CI-only control, so it was verified by reviewing the workflow, not by running it locally.
 
 ---
 
@@ -636,7 +640,7 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High), P6-5, P6-6, P6-7, P6-9 and two of the three P7 findings (one Medium, one Low), plus P6-8, P8-1 and P8-2, are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 0 Medium, 2 Low — 2 of 34 open**. P6-3 was referenced by this review (executive summary, A03 and the priority list) without its own numbered block, so it is not part of the 34-finding table; it is fixed here too and does not change those counts.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High), P6-5, P6-6, P6-7, P6-9 and two of the three P7 findings (one Medium, one Low), P6-8, P8-1 and P8-2, and the last two findings, P8-3 and P8-4, are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 0 Medium, 0 Low — 0 of 34 open**. P6-3 was referenced by this review (executive summary, A03 and the priority list) without its own numbered block, so it is not part of the 34-finding table; it is fixed here too and does not change those counts.
 
 Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). All three — availability (P2-1), the unauthenticated dashboard (P4-1/P4-2) and the `proven` label (P6-4) — are now closed, so no High remains open.
 
@@ -734,6 +738,10 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Lockfile guard (after fix) | `node scripts/check-lockfile.mjs`, then the lockfile version edited to `0.1.1` | exit 0; then exit 1 with `version is "0.1.1", package.json says "0.1.2"` |
 | CLI version (after fix) | `node dist/src/cli.js --version` | `0.1.2`, equal to `package.json.version` |
 | Test suite (after P6-8/P8-1/P8-2) | `npm test` | 28 tests, 28 pass (~7.2 s) — CLI-version test added |
+| Severity order in artifacts (after P8-3) | the fixture scan inside `npm test` | `result.findings` and `last-scan.json` are in non-decreasing severity rank; the test asserts both orders |
+| Unused-locals gate (after P8-3) | `npx tsc -p tsconfig.json --noEmit` | exit 0 with `noUnusedLocals: true`, after removing the four items it surfaced |
+| Test suite (after P8-3/P8-4) | `npm test` | 28 tests, 28 pass (~7.2 s) |
+| Self-scan (after P8-3/P8-4) | `node dist/src/cli.js scan . --json`; `report . --check` | SHIP, 0 blocking, 5 findings, score 90, `stats` has no `linesScanned`; report matches |
 | Self-scan after the status fix | `scan . --json`, `report . --check` | SHIP, 0 blocking, score 90, 5 findings, 0 proven; committed `SECURITY.md` still matches after metadata masking |
 | Boolean flags | `serve --help --rescan`, `serve --host 0.0.0.0 --allow-remote` | both parse; neither is treated as a value flag |
 | `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |
