@@ -29,7 +29,11 @@ async function api(path, options = {}) {
     ...options,
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `${response.status} ${response.statusText}`);
+  if (!response.ok) {
+    // Unexpected failures carry only a request id; the detail stays in the server log.
+    const suffix = data.requestId ? ` (request ${data.requestId})` : '';
+    throw new Error(`${data.error || `${response.status} ${response.statusText}`}${suffix}`);
+  }
   return data;
 }
 

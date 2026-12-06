@@ -13,6 +13,7 @@ import {
   pathExists,
   isJsonObject,
   readJsonFile,
+  ShipcheckError,
   sortBySeverity,
   truncate,
 } from '../util.js';
@@ -572,7 +573,7 @@ async function queryOsv(
       signal: AbortSignal.timeout(30000),
     });
     if (!response.ok) {
-      throw new Error(`OSV responded ${response.status} ${response.statusText}`);
+      throw new ShipcheckError('upstream', `OSV responded ${response.status} ${response.statusText}`);
     }
     const body = (await response.json()) as { results?: Array<{ vulns?: OsvVuln[] }> };
     chunk.forEach((pkg, index) => {

@@ -36,7 +36,15 @@ async function detectProjectName(root) {
     const cargo = await fs
         .readFile(path.join(root, 'Cargo.toml'), 'utf8')
         .then((text) => /^\s*name\s*=\s*"([^"]+)"/m.exec(text)?.[1])
-        .catch(() => undefined);
+        .catch((error) => {
+        // Absent is normal; unreadable is not, and silently falling back to the
+        // directory name hides a permission or filesystem problem.
+        const code = error instanceof Error && 'code' in error ? String(error.code) : '';
+        if (code !== 'ENOENT') {
+            console.error(`shipcheck: Cargo.toml could not be read${code ? ` (${code})` : ''}: ${error instanceof Error ? error.message : String(error)} — using the directory name`);
+        }
+        return undefined;
+    });
     if (cargo)
         return cargo;
     return path.basename(root);

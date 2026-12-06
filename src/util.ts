@@ -393,6 +393,22 @@ export function parseArgs(argv: string[]): ParsedArgs {
 const ENV_TRUE = new Set(['1', 'true', 'yes', 'on']);
 const ENV_FALSE = new Set(['0', 'false', 'no', 'off']);
 
+/**
+ * The failure classes the HTTP and CLI boundaries map, so nothing has to match
+ * on error strings to choose a status code.
+ */
+export type ShipcheckErrorCode = 'invalid-input' | 'not-found' | 'upstream' | 'internal';
+
+export class ShipcheckError extends Error {
+  constructor(
+    readonly code: ShipcheckErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'ShipcheckError';
+  }
+}
+
 /** A malformed environment variable, reported with the variable's name. */
 export class EnvError extends Error {
   constructor(message: string) {

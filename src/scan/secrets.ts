@@ -619,27 +619,39 @@ async function scanGitHistory(
 
   findings.sort((a, b) => a.severity.localeCompare(b.severity) || a.file!.localeCompare(b.file!));
 
-  const shallow = isShallowClone(ctx.root);
+  const shallowState = isShallowClone(ctx.root);
+  const shallow = shallowState.shallow;
+  // git could not answer: say so instead of implying the clone is complete.
+  const unknown = shallowState.problem
+    ? ` (could not determine whether the clone is shallow: ${shallowState.problem}; history may be incomplete)`
+    : '';
   return {
     findings,
-    detail: shallow
-      ? `shallow clone: only the fetched commits were scanned (${commits} commit${commits === 1 ? '' : 's'}); run git fetch --unshallow to audit the rest`
-      : `${commits} commit${commits === 1 ? '' : 's'} scanned for historical credentials${truncated ? ' (truncated)' : ''}`,
+    detail:
+      (shallow
+        ? `shallow clone: only the fetched commits were scanned (${commits} commit${commits === 1 ? '' : 's'}); run git fetch --unshallow to audit the rest`
+        : `${commits} commit${commits === 1 ? '' : 's'} scanned for historical credentials${truncated ? ' (truncated)' : ''}`) + unknown,
     ...(shallow ? { failed: true } : {}),
   };
 }
 
-/** A depth-limited clone hides the commits where removed credentials live. */
-function isShallowClone(root: string): boolean {
+/**
+ * A depth-limited clone hides the commits where removed credentials live.
+ * `problem` is set when git could not answer (no git, not a repository, a
+ * timeout), which is reported rather than being read as "not shallow".
+ */
+function isShallowClone(root: string): { shallow: boolean; problem: string | null } {
   try {
-    return (
-      execFileSync(
-        'git',
-        ['-C', root, '-c', 'safe.directory=*', 'rev-parse', '--is-shallow-repository'],
-        { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', timeout: 5000 },
-      ).trim() === 'true'
-    );
-  } catch {
-    return false;
+    return {
+      shallow:
+        execFileSync(
+          'git',
+          ['-C', root, '-c', 'safe.directory=*', 'rev-parse', '--is-shallow-repository'],
+          { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', timeout: 5000 },
+        ).trim() === 'true',
+      problem: null,
+    };
+  } catch (error) {
+    return { shallow: false, problem: error instanceof Error ? error.message : String(error) };
   }
 }

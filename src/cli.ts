@@ -183,17 +183,50 @@ function printHuman(result: ScanResult, artifactsWritten = true): void {
   console.log('');
 }
 
-async function persist(root: string, result: ScanResult): Promise<void> {
-  // Recording is best effort: a read-only checkout must still produce a verdict.
-  try {
-    const dataDir = process.env.SHIPCHECK_DATA_DIR
-      ? path.resolve(process.env.SHIPCHECK_DATA_DIR)
-      : path.join(root, '.shipcheck');
+/** SQLITE_BUSY (5) and SQLITE_BUSY_SNAPSHOT (262): another writer holds the lock. */
+function isDatabaseBusy(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const errcode = 'errcode' in error ? (error as { errcode?: unknown }).errcode : undefined;
+  if (errcode === 5 || errcode === 262) return true;
+  return error instanceof Error && /database is locked|SQLITE_BUSY/.test(error.message);
+}
+
+async function persist(root: string, result: ScanResult, quiet = false): Promise<void> {
+  const dataDir = process.env.SHIPCHECK_DATA_DIR
+    ? path.resolve(process.env.SHIPCHECK_DATA_DIR)
+    : path.join(root, '.shipcheck');
+
+  const write = (): void => {
     const store = openStore(dataDir);
-    recordScan(store, result);
-    store.db.close();
-  } catch {
-    /* dashboard persistence is optional */
+    try {
+      recordScan(store, result);
+    } finally {
+      // Close even when the write throws, so a failed persist does not leak the handle.
+      store.db.close();
+    }
+  };
+
+  // Recording is best effort: a read-only checkout must still produce a verdict.
+  // The failure is still reported, because "not registered yet" and "writes are
+  // failing" look identical from the dashboard otherwise.
+  let failure: unknown = null;
+  try {
+    write();
+  } catch (error) {
+    failure = error;
+    if (isDatabaseBusy(error)) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      try {
+        write();
+        failure = null;
+      } catch (retryError) {
+        failure = retryError;
+      }
+    }
+  }
+  if (failure !== null && !quiet) {
+    const reason = failure instanceof Error ? failure.message : String(failure);
+    console.error(color.yellow(`  dashboard persistence skipped: ${reason}`));
   }
 }
 
@@ -218,7 +251,7 @@ async function scanCommand(root: string, flags: Record<string, string | boolean>
     log: flags.json || flags.quiet ? () => {} : (message) => console.log(color.gray(`  ${message}`)),
   });
 
-  await persist(root, result);
+  await persist(root, result, Boolean(flags.quiet));
 
   if (flags.json) {
     console.log(JSON.stringify(result, null, 2));
@@ -267,7 +300,7 @@ async function proveCommand(root: string, positionals: string[], flags: Record<s
     baselineEnabled: Boolean(baseline),
   });
   await refreshArtifacts(root, result);
-  await persist(root, result);
+  await persist(root, result, Boolean(flags.quiet));
 
   console.log('');
   console.log(`  ${color.bold('proofs')} ${summary.proven} passed · ${summary.failed} did not reproduce · ${summary.attempted} executed`);
@@ -348,8 +381,12 @@ async function initCommand(root: string): Promise<number> {
       const suffix = `${current.endsWith('\n') || current === '' ? '' : '\n'}\n# shipcheck scan artifacts\n.shipcheck/*\n!.shipcheck/baseline.json\n`;
       await fs.writeFile(gitignorePath, current + suffix, 'utf8');
     }
-  } catch {
-    /* .gitignore is optional */
+  } catch (error) {
+    // Non-fatal, but the "wrote shipcheck.config.json" message above would
+    // otherwise imply the artifacts are ignored when they are not.
+    console.error(
+      color.yellow(`  could not add .shipcheck/* to .gitignore: ${error instanceof Error ? error.message : String(error)}`),
+    );
   }
 
   console.log(`

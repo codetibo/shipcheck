@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig } from '../config.js';
 import { runScan } from '../scan/index.js';
 import { getProject, getScan, listProjects, recordScan, dashboardSummary, } from '../store/db.js';
-import { envFlag, isJsonObject } from '../util.js';
+import { envFlag, isJsonObject, ShipcheckError } from '../util.js';
 import { asFindingId, asProjectId, asScanId } from '../types.js';
 import { pathExists } from '../util.js';
 const TOKEN_COOKIE = 'shipcheck_token';
@@ -40,6 +40,37 @@ function sendError(res, status, message) {
     sendJson(res, status, { error: message });
 }
 /**
+ * An unexpected failure is logged with everything needed to find it and
+ * answered with nothing: paths, SQLite diagnostics and git stderr are exactly
+ * what an attacker probing the filesystem wants, so the client gets an id that
+ * points at the server-side log line instead of the message.
+ */
+function sendInternalError(req, res, error) {
+    const requestId = randomUUID();
+    const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
+    console.error(`shipcheck: request ${requestId} failed — ${req.method ?? 'GET'} ${req.url ?? '/'}\n${detail}`);
+    if (!res.headersSent)
+        sendJson(res, 500, { error: 'internal error', requestId });
+    else
+        res.destroy();
+}
+/** Where a classified failure becomes an HTTP status. */
+function sendClassifiedError(res, error) {
+    if (error.code === 'invalid-input') {
+        sendError(res, 400, error.message);
+        return true;
+    }
+    if (error.code === 'not-found') {
+        sendError(res, 404, error.message);
+        return true;
+    }
+    if (error.code === 'upstream') {
+        sendError(res, 502, error.message);
+        return true;
+    }
+    return false;
+}
+/**
  * Build the request URL, or `null` when the request line or `Host` header is
  * not parseable. `Host` is attacker-controlled and Node's HTTP parser accepts
  * values the WHATWG URL parser rejects (`Host: a b`), so this is the first
@@ -61,7 +92,7 @@ async function readBody(req) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         size += buffer.length;
         if (size > 1_000_000)
-            throw new Error('request body too large');
+            throw new ShipcheckError('invalid-input', 'request body too large');
         chunks.push(buffer);
     }
     if (size === 0)
@@ -70,7 +101,7 @@ async function readBody(req) {
         return JSON.parse(Buffer.concat(chunks).toString('utf8'));
     }
     catch {
-        throw new Error('invalid JSON body');
+        throw new ShipcheckError('invalid-input', 'invalid JSON body');
     }
 }
 /**
@@ -436,7 +467,9 @@ export async function startServer(options) {
             sendError(res, 404, 'unknown endpoint');
         }
         catch (error) {
-            sendError(res, 500, error instanceof Error ? error.message : String(error));
+            if (error instanceof ShipcheckError && sendClassifiedError(res, error))
+                return;
+            sendInternalError(req, res, error);
         }
     };
     const server = http.createServer((req, res) => {
@@ -444,11 +477,7 @@ export async function startServer(options) {
         // outside its try block: without it the rejection is unhandled and Node
         // terminates the process, taking the dashboard down with one request.
         handler(req, res).catch((error) => {
-            console.error(`shipcheck: request failed: ${error instanceof Error ? error.message : String(error)}`);
-            if (!res.headersSent)
-                sendError(res, 500, 'internal error');
-            else
-                res.destroy();
+            sendInternalError(req, res, error);
         });
     });
     // Node's HTTP parser rejects malformed requests before the handler runs. A

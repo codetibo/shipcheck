@@ -353,6 +353,14 @@ test('dashboard mutations need the token, JSON and a registered root', async () 
     });
     assert.equal(simple.status, 415);
 
+    // Body parsing failures are input errors, not 500s (P5-3).
+    const malformed = await fetch(`${url}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...auth },
+      body: '{"path":',
+    });
+    assert.equal(malformed.status, 400);
+
     const crossSite = await fetch(`${url}/api/projects`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: 'http://evil.example', ...auth },

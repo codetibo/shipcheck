@@ -353,42 +353,54 @@ Fix applied: `serveCommand` installs one idempotent `shutdown` for `SIGINT` and 
 ### Phase 5 — Error Handling & Resilience
 
 ```
-[Medium] The 500 handler echoes internal error text to the client
-File: src/server/server.ts:285-287
+[Medium] The 500 handler echoes internal error text to the client (fixed after this review)
+File: src/server/server.ts:285-287 — after the fix: `sendInternalError` and `sendClassifiedError` in the same file, and the toast suffix in `web/app.js`
 Category: Error Handling / Information disclosure
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `sendError(res, 500, error instanceof Error ? error.message : String(error));`
 Why it matters: messages that reach here include `ENOENT: no such file or directory, open '/home/<user>/…'` (from `fs.stat`/`readFile` on a client-chosen path), `SQLITE_*` diagnostics, and `git log exited with code 128` bodies. Absolute host paths are exactly what an attacker enumerating a filesystem wants, and the same text is rendered in the browser toast (`web/app.js`).
 Suggested fix: log the detail server-side with a generated `requestId`, return `{ error: 'internal error', requestId }`.
+
+Fix applied: exactly that shape. The handler's catch and the createServer wrapper both call `sendInternalError`, which mints a UUID, logs `shipcheck: request <id> failed — <method> <url>` plus the stack to stderr, and answers `500 {"error":"internal error","requestId":"…"}`; if headers were already sent it destroys the response instead. The dashboard's `api()` appends `(request <id>)` to the message it shows, so an operator can quote the id without the page ever receiving the detail. Verified by tampering with a stored scan report: `GET /api/scans/<id>` returns the generic body above with status 500, while `stored scan report is not valid JSON` appears only in the server log.
 ```
 
 ```
-[Medium] Dashboard persistence failures are swallowed entirely
-File: src/cli.ts:178-196 (`persist`), also src/scan/sca.ts:534-552 (`hydrateVulns`), src/util.ts:369-378 (`git`)
+[Medium] Dashboard persistence failures are swallowed entirely (fixed after this review)
+File: src/cli.ts:178-196 (`persist`), also src/scan/sca.ts:534-552 (`hydrateVulns`), src/util.ts:369-378 (`git`) — after the fix: `persist` and `isDatabaseBusy` in `src/cli.ts`
 Category: Error Handling
+Status: FIXED after this review — see "Fix applied" below
 Evidence:
   } catch {
     /* dashboard persistence is optional */
   }
 Why it matters: the comment is right that a read-only checkout must still produce a verdict — but `persist` also swallows "database is locked", "disk full" and "schema drift". The operator sees `artifacts SECURITY.md · .shipcheck/…` and a healthy dashboard URL, while the dashboard is silently missing scans. There is no log line, so there is no way to tell "not registered yet" from "writes are failing".
 Suggested fix: keep the best-effort semantics but emit one stderr line (`persist skipped: <message>`) unless `--quiet`; distinguish `SQLITE_BUSY` (retry) from everything else.
+
+Fix applied: `persist` keeps the best effort and adds the diagnostic — one `dashboard persistence skipped: <message>` line on stderr unless `--quiet`, and the store handle is now closed in a `finally` so a failed write cannot leak it. A busy database (`errcode` 5 or 262, or a `database is locked`/`SQLITE_BUSY` message) gets one retry after 100 ms before it is reported, because the dashboard is the only other writer. Verified with `SHIPCHECK_DATA_DIR` pointing at a file: the scan still prints its verdict and exits 1, with exactly one `dashboard persistence skipped: EEXIST …` line; the same run with `--quiet` writes 0 bytes to stderr. `hydrateVulns` and `git()` keep their silent fallbacks deliberately: the first only drops advisory detail that already falls back to `medium`, and the second distinguishes "not a git checkout" from a failure through `gitInfo`'s `undefined`. Both are documented as such, and neither can make a verdict look healthier than it is.
 ```
 
 ```
-[Low] No error taxonomy; every failure is a bare `new Error(string)`
-File: src/server/server.ts:61, 72, src/scan/sca.ts (OSV errors), src/cli.ts (all command failures)
+[Low] No error taxonomy; every failure is a bare `new Error(string)` (fixed after this review)
+File: src/server/server.ts:61, 72, src/scan/sca.ts (OSV errors), src/cli.ts (all command failures) — after the fix: `ShipcheckError` in `src/util.ts`, the throws in `readBody` (`src/server/server.ts`) and `queryOsv` (`src/scan/sca.ts`), and `sendClassifiedError` at the HTTP boundary
 Category: Error Handling
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `throw new Error('request body too large');` / `throw new Error('invalid JSON body');` / `throw new Error(\`OSV responded ${response.status} ${response.statusText}\`)`
 Why it matters: callers cannot distinguish validation (`400`), not-found (`404`), upstream/network (`scanner error → NOT YET`) and programmer error (`500`) except by matching strings, so `src/server/server.ts` maps everything to 400 or 500 by position in the code rather than by class. `runScan`'s scanner-error path (`src/scan/index.ts:151-160`) is the one place that gets it right, and it does so by catching *everything*, which is why a bug in a scanner is indistinguishable from OSV being down in the report.
 Suggested fix: `class ShipcheckError extends Error { constructor(readonly code: 'invalid-input'|'not-found'|'upstream'|'internal', message: string) }`, throw from the leaves, map once at the HTTP/CLI boundary.
+
+Fix applied: `ShipcheckError` carries `invalid-input | not-found | upstream | internal`, and `readBody` throws `invalid-input` for an oversized or unparseable body; that alone fixes a real mis-status — a malformed JSON body used to reach the generic 500 path and now returns 400. `queryOsv` throws `upstream` for a non-OK OSV response instead of a bare `Error`. The server maps once in `sendClassifiedError` (400 / 404 / 502) and sends everything else through `sendInternalError`, so no call site matches on message text. The CLI keeps its three exit codes (`0 SHIP`, `1 NOT YET`, `2 error`) and prints the message; that is already a single boundary and branching on the class would not change the code it exits with. `internal` is the code for leaves that want to be explicit later; anything unclassified is treated as internal today.
 ```
 
 ```
-[Low] Empty catch blocks in the config/`init` path
-File: src/cli.ts (`.gitignore` read/write during `init`), src/config.ts:48-56 (Cargo.toml probe), src/scan/secrets.ts:633-645 (`isShallowClone`)
+[Low] Empty catch blocks in the config/`init` path (fixed after this review)
+File: src/cli.ts (`.gitignore` read/write during `init`), src/config.ts:48-56 (Cargo.toml probe), src/scan/secrets.ts:633-645 (`isShallowClone`) — after the fix: the `.gitignore` catch in `initCommand`, the `Cargo.toml` catch in `detectProjectName`, and the `{ shallow, problem }` return of `isShallowClone`
 Category: Error Handling
+Status: FIXED after this review — see "Fix applied" below
 Evidence: `} catch { /* .gitignore is optional */ }`
 Why it matters: `init` will report success having failed to append `.shipcheck/*` to `.gitignore` on a read-only or permission-denied `.gitignore`, and the next `git add .` commits scan artifacts. Low impact, but the message it prints (`wrote shipcheck.config.json`) is then only partly true.
 Suggested fix: capture and print the reason, still non-fatal.
+
+Fix applied: all three now keep the fallback but name the reason. `init` prints `could not add .shipcheck/* to .gitignore: <message>` and still exits 0, so the success line above it is no longer only partly true. The `Cargo.toml` probe stays silent for `ENOENT` (the normal case) and warns with the errno and message otherwise. `isShallowClone` returns `{ shallow, problem }`; when git cannot answer, the scanners detail line says `could not determine whether the clone is shallow: <reason>; history may be incomplete` instead of implying a complete scan — the verdict and `failed` flag are unchanged, so this is visibility, not a behaviour change. Verified: a `.gitignore` that is a directory produces one warning and `init` exits 0; a `Cargo.toml` that is a directory produces `Cargo.toml could not be read (EISDIR) … — using the directory name`; missing files stay silent.
 ```
 
 ### Phase 6 — Security Audit
@@ -401,11 +413,11 @@ Suggested fix: capture and print the reason, still non-fatal.
 | A02 Cryptographic failures | **Finding** — P6-9 (artifacts at rest). No weak crypto in app code: `sha256` for fingerprints, `sha1` only for non-security ids |
 | A03 Injection | **Clean for own code** — all SQL is prepared (`src/store/db.ts`), all subprocesses use `execFileSync`/`spawn` with argument arrays and no `shell: true` (verified across `src/`). The one injection-class defect is P6-3 (code injection via proofs) |
 | A04 Insecure design | **Findings** — P6-4 (proven semantics), P6-7 (`minSeverity` false SHIP), no rate limiting on `/api/projects` or ignore endpoints; P4-1 fixed |
-| A05 Security misconfiguration | **Finding** — P6-6 (no CSP/X-Frame-Options/nosniff); P5-1 (verbose 500) |
+| A05 Security misconfiguration | **Finding** — P6-6 (no CSP/X-Frame-Options/nosniff). P5-1 (verbose 500) is fixed after this review |
 | A06 Vulnerable components | **Finding** — P8-4 (own deps are installed with `--no-audit` and never scanned in CI) |
 | A07 Auth failures | **Implemented where it matters** — a shared token guards every route except `/api/health` whenever `SHIPCHECK_TOKEN` is set, and is mandatory for any non-loopback bind (P4-1, fixed) |
 | A08 Data/software integrity | **Finding (low)** — `dist/` is committed; CI verifies freshness (`shipcheck.yml:36-37`) which is a reasonable control. `SHA-256` integrity present in `package-lock.json` for all 4 entries |
-| A09 Logging & monitoring | **Finding (low)** — no structured logging; auth/validation failures do not exist to be logged; P5-2 swallows dashboard write failures |
+| A09 Logging & monitoring | **Finding (low)** — no structured logging; P5-1/P5-2 fixed: failures log with a request id and persistence failures are reported |
 | A10 SSRF | **Finding** — P6-5 |
 
 ```
@@ -592,7 +604,7 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low) and all four P4 findings (one Critical, one High, one Medium, one Low) are fixed in the commits that add this note, so the current open posture is **0 Critical, 1 High, 7 Medium, 9 Low — 17 of 34 open**.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low) and all four P5 findings (two Medium, two Low) are fixed in the commits that add this note, so the current open posture is **0 Critical, 1 High, 5 Medium, 7 Low — 13 of 34 open**.
 
 Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). Two of those three — availability (P2-1) and the unauthenticated dashboard (P4-1/P4-2) — are now closed; the remaining High is the `proven` label (P6-4).
 
@@ -660,6 +672,12 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Query count | `listProjects` over 3 projects with `prepare` instrumented | 1 statement (was `1 + 2N` = 7) |
 | Signal shutdown (after fix) | `SIGTERM` to a serving process | exit 0, shutdown logged, data dir holds `shipcheck.db` with no `-wal`/`-shm` |
 | Test suite (after Phase 4) | `npm test` | 16 tests, 16 pass (~5.8 s) — auth/CSRF/containment regression test added |
+| Unexpected 500 (after fix) | `GET /api/scans/:id` with the stored report replaced by invalid JSON | `500 {"error":"internal error","requestId":"…"}`; the parse error appears only in the server log |
+| Persistence failure (after fix) | `SHIPCHECK_DATA_DIR` pointing at a file, then the same run with `--quiet` | verdict still printed, exit 1, one `dashboard persistence skipped: EEXIST …` line; `--quiet` writes 0 bytes to stderr |
+| Unwritable `.gitignore` (after fix) | `init` where `.gitignore` is a directory | exit 0, names `EISDIR` and the path |
+| Unreadable `Cargo.toml` (after fix) | `policy` where `Cargo.toml` is a directory | exit 0, `Cargo.toml could not be read (EISDIR) … — using the directory name` |
+| Invalid JSON body (after fix) | `POST /api/projects` with `{"path":` | 400 (previously 500) |
+| Test suite (after Phase 5) | `npm test` | 16 tests, 16 pass (~6.0 s) |
 | Boolean flags | `serve --help --rescan`, `serve --host 0.0.0.0 --allow-remote` | both parse; neither is treated as a value flag |
 | `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |
 

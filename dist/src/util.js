@@ -355,6 +355,14 @@ export function parseArgs(argv) {
 /* --------------------------------------------------------------------- env */
 const ENV_TRUE = new Set(['1', 'true', 'yes', 'on']);
 const ENV_FALSE = new Set(['0', 'false', 'no', 'off']);
+export class ShipcheckError extends Error {
+    code;
+    constructor(code, message) {
+        super(message);
+        this.code = code;
+        this.name = 'ShipcheckError';
+    }
+}
 /** A malformed environment variable, reported with the variable's name. */
 export class EnvError extends Error {
     constructor(message) {

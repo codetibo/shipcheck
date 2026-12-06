@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { findingId, pathExists, isJsonObject, readJsonFile, sortBySeverity, truncate, } from '../util.js';
+import { findingId, pathExists, isJsonObject, readJsonFile, ShipcheckError, sortBySeverity, truncate, } from '../util.js';
 const OSV_CHUNK = 500;
 const MAX_PACKAGES = 3000;
 /* ------------------------------------------------------------ manifests */
@@ -496,7 +496,7 @@ async function queryOsv(ctx, packages) {
             signal: AbortSignal.timeout(30000),
         });
         if (!response.ok) {
-            throw new Error(`OSV responded ${response.status} ${response.statusText}`);
+            throw new ShipcheckError('upstream', `OSV responded ${response.status} ${response.statusText}`);
         }
         const body = (await response.json());
         chunk.forEach((pkg, index) => {
