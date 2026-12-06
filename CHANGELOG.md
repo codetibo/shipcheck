@@ -11,6 +11,11 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 
 ### Changed
 
+- Proof harnesses run in a child with a bounded environment (`PATH`, `HOME`,
+  temp dirs, locale) instead of a copy of the runner's. Repository code under
+  scan can no longer read `GITHUB_TOKEN`, cloud keys or any other secret the
+  runner holds; `--no-prove` still skips execution, and the docs no longer call
+  a generated harness safe to run.
 - Scan artifacts under `.shipcheck/` and the generated proof harnesses are
   written owner-only (`0600`), and the dashboard database is tightened the same
   way. A `critical` secret now keeps two characters of context when redacted

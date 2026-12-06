@@ -119,10 +119,12 @@ ok 1 - SQL built from request input — SQL payload reaches the query string
 # pass 1
 ```
 
-The harness imports nothing from your project, is committed to the repo, and is
-safe to run in CI (`node --test .shipcheck/proofs`). A finding only becomes
-`proven` when that test passes; if it does not reproduce, the finding drops to
-`suspected` instead of being reported as fact.
+The harness imports nothing from your project. It is generated from repository
+code, so shipcheck runs it in a child with a bounded environment — `PATH`,
+`HOME`, temp dirs, locale, never the runner's tokens — and a 20 s timeout;
+`--no-prove` skips execution entirely for a checkout you do not trust. A finding
+only becomes `proven` when that test passes; if it does not reproduce, the
+finding drops to `suspected` instead of being reported as fact.
 
 ---
 

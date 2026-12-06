@@ -8,6 +8,7 @@ import test from 'node:test';
 import { emptyConfig, ignoreExpired, loadConfig } from '../src/config.js';
 import { securityReportDrift } from '../src/report/markdown.js';
 import { saveBaseline, runScan } from '../src/scan/index.js';
+import { proofEnvironment } from '../src/prove.js';
 import { scanSca } from '../src/scan/sca.js';
 import type { Ecosystem, OsvVuln } from '../src/scan/sca.js';
 import { startServer } from '../src/server/server.js';
@@ -1214,6 +1215,26 @@ test('minSeverity hides findings from reports without unblocking the verdict', a
     expectedTotal,
     'only non-blocking findings below minSeverity stay hidden',
   );
+});
+
+test('proof children inherit a bounded environment instead of the runner secrets', () => {
+  const env = proofEnvironment({
+    PATH: '/usr/local/bin:/usr/bin',
+    HOME: '/home/runner',
+    TMPDIR: '/tmp',
+    LANG: 'C.UTF-8',
+    SHIPCHECK_TOKEN: 'dashboard-secret',
+    GITHUB_TOKEN: 'ghs_example',
+    AWS_SECRET_ACCESS_KEY: 'aws-example',
+    NODE_OPTIONS: '--require ./malicious.js',
+    NODE_TEST_CONTEXT: 'child-v8',
+  });
+  assert.deepEqual(env, {
+    PATH: '/usr/local/bin:/usr/bin',
+    HOME: '/home/runner',
+    TMPDIR: '/tmp',
+    LANG: 'C.UTF-8',
+  });
 });
 
 test('scan artifacts, proofs and the dashboard database are owner-only', async () => {
