@@ -194,10 +194,39 @@ want the status on the repo homepage.
 
 The `.shipcheck/` files quote redacted credentials, source excerpts and proof
 transcripts, so they are written owner-only (`0600`), as are the proof harnesses
-and the dashboard database. Treat the directory as sensitive: nothing in it is
-encrypted, so a shared volume, backup or container image carries that material.
-`SECURITY.md` is the artifact meant for review — it carries the same redacted
-evidence.
+and the dashboard database. Treat the directory as sensitive: by default nothing
+in it is encrypted, so a shared volume, backup or container image carries that
+material. `SECURITY.md` is the artifact meant for review — it carries the same
+redacted evidence.
+
+### Encryption at rest
+
+Set `SHIPCHECK_KEY` to encrypt that material with AES-256-GCM:
+
+```bash
+SHIPCHECK_KEY=$(openssl rand -hex 32) shipcheck scan
+SHIPCHECK_KEY=… shipcheck report . --check   # reads the encrypted last scan
+SHIPCHECK_KEY=… shipcheck serve --data-dir /data
+```
+
+The key is a passphrase used with a per-file scrypt salt; the files become
+self-describing binary envelopes (`SHPKSC01` header) with an authentication tag,
+so a wrong key fails loudly instead of producing garbage. Encrypted:
+`.shipcheck/last-scan.json`, `.shipcheck/findings.md`, every harness under
+`.shipcheck/proofs/`, and `shipcheck.db`. `SECURITY.md` stays plaintext because
+it is the artifact meant to be committed and reviewed, and `baseline.json` is
+fingerprints only.
+
+Execution still needs plaintext for a moment: since SQLite and `node --test`
+cannot read an envelope, the dashboard database is opened as an owner-only
+`0700` temporary copy (flushed back encrypted after every recorded scan, removed
+at exit), and each proof harness is decrypted to a `0600` temp file for its run
+and deleted immediately. That is why an encrypted harness records
+`shipcheck prove <id>` as its command instead of `node --test <path>`.
+
+Files written before the key was set stay readable: plaintext is passed through
+on read and re-encrypted on the next write, so rotating the key in is a scan
+away. Losing the key loses the artifacts — there is no recovery path, by design.
 
 ---
 
@@ -257,7 +286,7 @@ state; `/repos` must be writable because scans write `SECURITY.md` into projects
 
 Environment variables: `SHIPCHECK_DATA_DIR`, `SHIPCHECK_HOST`,
 `SHIPCHECK_PORT`, `SHIPCHECK_TOKEN`, `SHIPCHECK_OFFLINE=1`, `SHIPCHECK_OSV_URL`,
-`SHIPCHECK_DEBUG=1`.
+`SHIPCHECK_KEY` (encrypt artifacts and the database at rest), `SHIPCHECK_DEBUG=1`.
 The image starts with `--allow-remote`, so `SHIPCHECK_TOKEN` is mandatory in
 Docker and `docker run` refuses to start without it.
 

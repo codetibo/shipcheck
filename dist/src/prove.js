@@ -1,6 +1,9 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
+import { encryptionKey, encrypt } from './crypto.js';
 import { ensureDir, truncate, writePrivateFile } from './util.js';
 /**
  * Turning findings into proofs.
@@ -286,18 +289,39 @@ export async function runProofs(root, findings, candidates, log) {
         generated++;
         const fileName = `${finding.id}.test.mjs`;
         const proofPath = path.join(dir, fileName);
-        await writePrivateFile(proofPath, js);
-        // Repository-derived code runs in this child, so it gets the bounded set:
-        // no runner secrets, and no NODE_TEST_CONTEXT to make the harness skip
-        // itself when shipcheck is executed by a test.
-        const run = await runNodeTest(proofPath, root, proofEnvironment());
+        // With SHIPCHECK_KEY the harness is stored as an envelope. node cannot
+        // execute an envelope, so the child runs an owner-only temporary copy that
+        // is removed as soon as it finishes; only the encrypted file is kept.
+        const passphrase = encryptionKey();
+        let run;
+        if (passphrase) {
+            const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-proof-'));
+            try {
+                const tempPath = path.join(tempDir, 'proof.test.mjs');
+                await fs.writeFile(tempPath, js, { mode: 0o600 });
+                // Repository-derived code runs in this child, so it gets the bounded
+                // set: no runner secrets, and no NODE_TEST_CONTEXT to make the harness
+                // skip itself when shipcheck is executed by a test.
+                run = await runNodeTest(tempPath, root, proofEnvironment());
+            }
+            finally {
+                await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+            }
+            await fs.writeFile(proofPath, encrypt(js, passphrase), { mode: 0o600 });
+        }
+        else {
+            await writePrivateFile(proofPath, js);
+            run = await runNodeTest(proofPath, root, proofEnvironment());
+        }
         summary.attempted++;
         const output = `${run.stdout}\n${run.stderr}`.trim();
         const ok = run.status === 0 && !/not ok|AssertionError/.test(output);
         const relative = path.relative(root, proofPath).split(path.sep).join('/');
         finding.proof = {
             path: relative,
-            command: `node --test ${relative}`,
+            // An encrypted harness cannot be handed to node directly; `shipcheck prove`
+            // decrypts it (to a temporary copy) and runs it again.
+            command: passphrase ? `shipcheck prove ${finding.id.slice(0, 8)}` : `node --test ${relative}`,
             ok,
             payload: PAYLOADS[candidate.kind].payload,
             output: truncate(output.split('\n').slice(-14).join('\n'), 900),

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { CryptoError, readProtectedText } from './crypto.js';
 import { asFindingId } from './types.js';
 import type { FileIndexEntry, FindingId, ScanConfig, Severity } from './types.js';
 
@@ -570,10 +571,13 @@ export class JsonFileError extends Error {
 export async function readJsonFile(file: string): Promise<unknown> {
   let text: string;
   try {
-    text = await fs.readFile(file, 'utf8');
+    // Encrypted artifacts pass through here too; the helper returns plaintext
+    // files unchanged and names the file when a key is missing or wrong.
+    text = await readProtectedText(file);
   } catch (error) {
     const code = error instanceof Error && 'code' in error ? String(error.code) : '';
     if (code === 'ENOENT') return null;
+    if (error instanceof CryptoError) throw new JsonFileError(file, error.message.replace(`${file}: `, ''));
     throw new JsonFileError(file, `cannot be read${code ? ` (${code})` : ''}`);
   }
   try {

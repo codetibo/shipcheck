@@ -9,6 +9,13 @@ users can pin a tag: `uses: codetibo/shipcheck@v0.1.0`.
 
 ## [Unreleased]
 
+### Added
+
+- `SHIPCHECK_KEY` encrypts scan artifacts, proof harnesses and the dashboard
+  database at rest (AES-256-GCM, per-file scrypt salt). Plaintext files stay
+  readable and are re-encrypted on the next write; `SECURITY.md` stays plaintext
+  because it is the reviewed artifact.
+
 ### Changed
 
 - Removed the dead `scan.secretFiles` setting and the always-zero

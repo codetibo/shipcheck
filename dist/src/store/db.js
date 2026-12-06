@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { decryptFileBytes, encryptionKey, isEncrypted, writeProtectedSync } from '../crypto.js';
 import { asProjectId, asScanId } from '../types.js';
 import { fingerprint } from '../util.js';
 const SCHEMA = `
@@ -27,24 +29,77 @@ CREATE INDEX IF NOT EXISTS scans_by_project ON scans (project_id, started_at DES
 export function projectId(projectPath) {
     return asProjectId(fingerprint(['project', path.resolve(projectPath)]));
 }
+/** True when the file starts with our envelope magic (a few bytes, not the whole DB). */
+function startsEncrypted(file) {
+    const fd = fs.openSync(file, 'r');
+    try {
+        const head = Buffer.alloc(8);
+        const read = fs.readSync(fd, head, 0, 8, 0);
+        return isEncrypted(head.subarray(0, read));
+    }
+    finally {
+        fs.closeSync(fd);
+    }
+}
 export function openStore(dataDir) {
     fs.mkdirSync(dataDir, { recursive: true });
     const file = path.join(dataDir, 'shipcheck.db');
-    const db = new DatabaseSync(file);
-    // The report column holds redacted credentials and source snippets. SQLite
-    // creates the WAL/SHM files with this file's mode, so tightening the database
-    // tightens the whole set. Best-effort: a mounted volume may not support it.
-    try {
-        fs.chmodSync(file, 0o600);
+    const passphrase = encryptionKey();
+    const exists = fs.existsSync(file);
+    if (!passphrase && exists && startsEncrypted(file)) {
+        throw new Error(`${file}: encrypted with SHIPCHECK_KEY; set it to open the dashboard database`);
     }
-    catch (error) {
-        // Non-fatal on a filesystem without POSIX modes, but not silent: the report
-        // column is the thing being protected.
-        console.error(`shipcheck: could not restrict ${file} to 0600: ${error instanceof Error ? error.message : String(error)}`);
+    // SQLite cannot read an envelope, so with a key the canonical file stays
+    // encrypted and the live database is an owner-only temporary copy that is
+    // flushed back after every recorded scan.
+    let workingDir = null;
+    let dbPath = file;
+    if (passphrase) {
+        workingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipcheck-db-'));
+        dbPath = path.join(workingDir, 'shipcheck.db');
+        if (exists) {
+            // A database written before the key was set is imported as plaintext and
+            // becomes encrypted on the first flush.
+            const stored = fs.readFileSync(file);
+            fs.writeFileSync(dbPath, isEncrypted(stored) ? decryptFileBytes(stored, file) : stored, { mode: 0o600 });
+        }
+        const dir = workingDir;
+        process.once('exit', () => {
+            try {
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+            catch {
+                /* exit-time cleanup is best effort */
+            }
+        });
     }
-    db.exec('PRAGMA journal_mode = WAL;');
+    const db = new DatabaseSync(dbPath);
+    if (passphrase) {
+        // WAL would leave plaintext pages in a sidecar next to the temporary copy;
+        // MEMORY keeps the whole rollback journal off the filesystem.
+        db.exec('PRAGMA journal_mode = MEMORY;');
+    }
+    else {
+        // The report column holds redacted credentials and source snippets. SQLite
+        // creates the WAL/SHM files with this file's mode, so tightening the database
+        // tightens the whole set. Best-effort: a mounted volume may not support it.
+        try {
+            fs.chmodSync(file, 0o600);
+        }
+        catch (error) {
+            // Non-fatal on a filesystem without POSIX modes, but not silent: the report
+            // column is the thing being protected.
+            console.error(`shipcheck: could not restrict ${file} to 0600: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        db.exec('PRAGMA journal_mode = WAL;');
+    }
     db.exec(SCHEMA);
-    return { db, dir: dataDir };
+    const persist = () => {
+        if (!passphrase)
+            return;
+        writeProtectedSync(file, fs.readFileSync(dbPath));
+    };
+    return { db, dir: dataDir, persist };
 }
 export function recordScan(store, result) {
     const id = projectId(result.project.path);
@@ -62,6 +117,9 @@ export function recordScan(store, result) {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(result.id, id, result.startedAt, result.finishedAt, result.verdict.status, result.verdict.blockingCount, result.verdict.counts.total, result.verdict.score, result.durationMs, JSON.stringify(result));
         store.db.exec('COMMIT');
+        // Flushed outside the transaction, so the envelope only ever sees committed
+        // state and a crash mid-write leaves the previous snapshot intact.
+        store.persist();
     }
     catch (error) {
         try {

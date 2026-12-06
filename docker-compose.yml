@@ -22,6 +22,9 @@ services:
       SHIPCHECK_OFFLINE: "${SHIPCHECK_OFFLINE:-}"
       # OSV mirror for the dependency audit; repo config cannot set this.
       SHIPCHECK_OSV_URL: "${SHIPCHECK_OSV_URL:-}"
+      # Optional passphrase: encrypts scan artifacts, proofs and shipcheck.db.
+      # The database is decrypted into /tmp (tmpfs below) while the server runs.
+      SHIPCHECK_KEY: "${SHIPCHECK_KEY:-}"
     command:
       - serve
       - --host

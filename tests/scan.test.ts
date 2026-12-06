@@ -6,13 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { emptyConfig, ignoreExpired, loadConfig } from '../src/config.js';
+import { decrypt, encrypt, isEncrypted } from '../src/crypto.js';
 import { securityReportDrift } from '../src/report/markdown.js';
-import { saveBaseline, runScan } from '../src/scan/index.js';
+import { readScanArtifact, saveBaseline, runScan } from '../src/scan/index.js';
 import { proofEnvironment } from '../src/prove.js';
 import { scanSca } from '../src/scan/sca.js';
 import type { Ecosystem, OsvVuln } from '../src/scan/sca.js';
 import { startServer } from '../src/server/server.js';
-import { openStore, recordScan } from '../src/store/db.js';
+import { getScan, listProjects, openStore, recordScan } from '../src/store/db.js';
 import { asScanId } from '../src/types.js';
 import type { ScanContext, ScanResult } from '../src/types.js';
 import { envOsvUrl, globToRegExp, scanConfigDefaults, severityRank } from '../src/util.js';
@@ -24,6 +25,19 @@ async function copyFixture(): Promise<string> {
   const root = path.join(dir, 'app');
   await fs.cp(FIXTURE, root, { recursive: true });
   return root;
+}
+
+/** Run with SHIPCHECK_KEY set (or removed when `key` is null), then restore it. */
+async function withKey<T>(key: string | null, run: () => Promise<T> | T): Promise<T> {
+  const previous = process.env.SHIPCHECK_KEY;
+  if (key === null) delete process.env.SHIPCHECK_KEY;
+  else process.env.SHIPCHECK_KEY = key;
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete process.env.SHIPCHECK_KEY;
+    else process.env.SHIPCHECK_KEY = previous;
+  }
 }
 
 async function scan(root: string, overrides: Partial<Parameters<typeof runScan>[0]> = {}): Promise<ScanResult> {
@@ -1284,4 +1298,88 @@ test('scan artifacts, proofs and the dashboard database are owner-only', async (
   } finally {
     store.db.close();
   }
+});
+
+test('encryption envelopes round-trip and reject a wrong key', () => {
+  const passphrase = 'test-passphrase';
+  const sealed = encrypt('{"hello":"world"}', passphrase);
+  assert.ok(isEncrypted(sealed), 'encrypt must produce an envelope');
+  assert.equal(sealed.subarray(0, 8).toString('ascii'), 'SHPKSC01');
+  assert.equal(decrypt(sealed, passphrase).toString('utf8'), '{"hello":"world"}');
+  assert.throws(() => decrypt(sealed, 'other-passphrase'), /wrong SHIPCHECK_KEY/);
+
+  // Legacy plaintext is passed through, so enabling the key never strands files.
+  const plain = Buffer.from('{"legacy":true}');
+  assert.ok(decrypt(plain, passphrase).equals(plain));
+
+  // Every envelope gets its own salt, so the same plaintext does not repeat.
+  assert.notEqual(encrypt('same', passphrase).toString('hex'), encrypt('same', passphrase).toString('hex'));
+});
+
+test('SHIPCHECK_KEY encrypts scan artifacts and proof harnesses at rest', async () => {
+  const root = await copyFixture();
+  const result = await withKey('test-key', () => scan(root));
+
+  const lastScan = path.join(root, '.shipcheck', 'last-scan.json');
+  const sealed = await fs.readFile(lastScan);
+  assert.ok(isEncrypted(sealed), 'last-scan.json should be an envelope');
+  assert.ok(!sealed.toString('utf8').includes('sql-injection'), 'ciphertext must not leak rule ids');
+  assert.ok(isEncrypted(await fs.readFile(path.join(root, '.shipcheck', 'findings.md'))));
+
+  // SECURITY.md is the reviewable artifact and stays plaintext on purpose.
+  assert.match(await fs.readFile(path.join(root, 'SECURITY.md'), 'utf8'), /NOT YET/);
+
+  // Proofs still run: the child gets a temporary plaintext copy, the file kept
+  // under .shipcheck/proofs is the envelope.
+  const proofDir = path.join(root, '.shipcheck', 'proofs');
+  const proofs = await fs.readdir(proofDir);
+  assert.ok(proofs.length > 0, 'the fixture produces proof harnesses');
+  for (const proof of proofs) {
+    assert.ok(isEncrypted(await fs.readFile(path.join(proofDir, proof))), proof);
+  }
+  const sql = result.findings.find((finding) => finding.ruleId === 'sast/sql-injection');
+  assert.equal(sql?.status, 'proven', 'the harness must still execute under encryption');
+  assert.match(sql?.proof?.command ?? '', /^shipcheck prove /);
+
+  // Reading needs the key, and a wrong key is not silently accepted.
+  await withKey('test-key', async () => {
+    const reread = await readScanArtifact(lastScan);
+    assert.ok(reread);
+    assert.equal(reread.findings.length, result.findings.length);
+  });
+  await assert.rejects(withKey(null, () => readScanArtifact(lastScan)), /encrypted with SHIPCHECK_KEY/);
+  await assert.rejects(withKey('wrong-key', () => readScanArtifact(lastScan)), /wrong SHIPCHECK_KEY/);
+});
+
+test('SHIPCHECK_KEY encrypts the dashboard database at rest', async () => {
+  const root = await copyFixture();
+  const result = await scan(root, { writeReport: false });
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipcheck-db-key-'));
+
+  await withKey('db-key', async () => {
+    const store = openStore(dataDir);
+    try {
+      recordScan(store, result);
+    } finally {
+      store.db.close();
+    }
+  });
+
+  const dbFile = path.join(dataDir, 'shipcheck.db');
+  const sealed = await fs.readFile(dbFile);
+  assert.ok(isEncrypted(sealed), 'the database should be an envelope');
+  assert.ok(!sealed.toString('utf8').includes('vulnerable-app'), 'ciphertext must not leak project names');
+
+  await withKey('db-key', async () => {
+    const store = openStore(dataDir);
+    try {
+      assert.equal(listProjects(store).length, 1);
+      assert.equal(getScan(store, result.id)?.findings.length, result.findings.length);
+    } finally {
+      store.db.close();
+    }
+  });
+
+  await assert.rejects(withKey(null, async () => openStore(dataDir).db.close()), /encrypted with SHIPCHECK_KEY/);
+  await assert.rejects(withKey('wrong-key', async () => openStore(dataDir).db.close()), /wrong SHIPCHECK_KEY/);
 });
