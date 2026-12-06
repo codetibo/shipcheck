@@ -409,11 +409,11 @@ Fix applied: all three now keep the fallback but name the reason. `init` prints 
 
 | Category | Verdict |
 |---|---|
-| A01 Broken access control | **Finding** — P6-6 (clickjacking). P4-1 (no auth, arbitrary path) and P4-2 (CSRF) are fixed after this review |
+| A01 Broken access control | **Fixed after this review** — P4-1 (no auth, arbitrary path), P4-2 (CSRF) and P6-6 (`X-Frame-Options: DENY` + `frame-ancestors 'none'` end the clickjacking path) |
 | A02 Cryptographic failures | **Finding** — P6-9 (artifacts at rest). No weak crypto in app code: `sha256` for fingerprints, `sha1` only for non-security ids |
 | A03 Injection | **Clean for own code** — all SQL is prepared (`src/store/db.ts`), all subprocesses use `execFileSync`/`spawn` with argument arrays and no `shell: true` (verified across `src/`). The one injection-class defect is P6-3 (code injection via proofs) |
 | A04 Insecure design | **Findings** — P6-7 (`minSeverity` false SHIP), no rate limiting on `/api/projects` or ignore endpoints. P4-1 and P6-4 (proven semantics) are fixed after this review |
-| A05 Security misconfiguration | **Finding** — P6-6 (no CSP/X-Frame-Options/nosniff). P5-1 (verbose 500) is fixed after this review |
+| A05 Security misconfiguration | **Fixed after this review** — P6-6 adds CSP, `X-Frame-Options`, `nosniff` and `Referrer-Policy` to every response; P5-1 (verbose 500) was fixed earlier |
 | A06 Vulnerable components | **Finding** — P8-4 (own deps are installed with `--no-audit` and never scanned in CI) |
 | A07 Auth failures | **Implemented where it matters** — a shared token guards every route except `/api/health` whenever `SHIPCHECK_TOKEN` is set, and is mandatory for any non-loopback bind (P4-1, fixed) |
 | A08 Data/software integrity | **Finding (low)** — `dist/` is committed; CI verifies freshness (`shipcheck.yml:36-37`) which is a reasonable control. `SHA-256` integrity present in `package-lock.json` for all 4 entries |
@@ -451,12 +451,15 @@ Fix applied: took the first option. The endpoint is now operator configuration: 
 ```
 
 ```
-[Medium] No security headers on the dashboard, and the risk-acceptance form is frameable
-File: src/server/server.ts:44-52 (`sendJson`), 85-105 (static), no `Content-Security-Policy` anywhere
+[Medium] No security headers on the dashboard, and the risk-acceptance form is frameable (fixed after this review)
+File: src/server/server.ts:44-52 (`sendJson`), 85-105 (static), no `Content-Security-Policy` anywhere — after the fix: the `SECURITY_HEADERS` map and its three spread sites (`sendJson`, `serveStatic`, the token-bootstrap `302`) in the same file
 Category: Security misconfiguration (A05) / Clickjacking
+Status: FIXED after this review — see "Fix applied" below
 Evidence: response headers are limited to `content-type`, `cache-control`, `content-length`.
 Why it matters: the dashboard renders a one-click "accept this risk" form (`web/app.js` ignore form → `POST /api/scans/:id/findings/:id/ignore`). With no `X-Frame-Options`/`frame-ancestors`, an attacker page can frame `http://127.0.0.1:4173`, and the click lands because P4-2 means no token or origin check blocks it. Even without framing, the absence of CSP means any future `innerHTML` regression in `web/app.js` is immediately exploitable rather than mitigated.
 Suggested fix: `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; object-src 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` on every response; add a nonce if inline scripts are introduced.
+
+Fix applied: one `SECURITY_HEADERS` map is spread into all three response paths — `sendJson` (JSON, every classified error and the generic 500), `serveStatic` and the token-bootstrap `302` — instead of being repeated per route, so a new endpoint cannot forget it. `X-Frame-Options: DENY` plus `frame-ancestors 'none'` ends the clickjacking path to the risk-acceptance form. The CSP is `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'`: `'unsafe-inline'` is limited to styles because `web/app.js` sets layout through inline `style` attributes, while scripts stay external (`<script type="module" src="/app.js">`), which is what makes the CSP a real backstop for a future `innerHTML` mistake; `img-src … data:` keeps the inline SVG favicon. `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` are added as the finding asked. No nonce was added — there are no inline scripts to authorise. Verified with `curl -D -` against a token-protected server: the static page (200 in the test), a 401 JSON body and the `302` bootstrap all carry the four headers, and the cookie redirect still works. The dashboard test asserts the headers on both an HTML and a JSON response, including that inline style handling stays allowed.
 ```
 
 ```
@@ -619,7 +622,7 @@ Suggested fix: also run the diff check in `release.yml` before tagging (it curre
 
 Note on double counting: P4-1 appears in Phase 4 and is cross-referenced in Phase 6.1 (counted once, in Phase 4). P2-1 is “High” under Phase 2 and is the A05/A01 driver in 6.1 — counted once. The table counts each finding once, in the phase where the defect lives.
 
-**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High), P6-5 and two of the three P7 findings (one Medium, one Low) are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 3 Medium, 5 Low — 8 of 34 open**.
+**Post-review state:** the table records findings as found. P1-1–P1-5 (three Medium, two Low), all four P2 findings (one High, two Medium, one Low), all four P3 findings (three Medium, one Low), all four P4 findings (one Critical, one High, one Medium, one Low), all four P5 findings (two Medium, two Low), P6-4 (the last High), P6-5, P6-6 and two of the three P7 findings (one Medium, one Low) are fixed in the commits that add this note, and P7-3 is closed as not applicable (see its note), so the current open posture is **0 Critical, 0 High, 2 Medium, 5 Low — 7 of 34 open**.
 
 Severity distribution read: one Critical, three Highs, but the Highs are concentrated in the surfaces a security gate cannot afford to get wrong (process availability, verdict truth, proof execution). All three — availability (P2-1), the unauthenticated dashboard (P4-1/P4-2) and the `proven` label (P6-4) — are now closed, so no High remains open.
 
@@ -627,7 +630,7 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 
 | # | Fix | Effort | Why ranked here |
 |---|---|---|---|
-| 1 | **Authenticate and constrain the dashboard API** — P4-1/P4-2 **done**: loopback by default, `SHIPCHECK_TOKEN` mandatory for any non-loopback bind and checked on every route except `/api/health`, `realpath` containment on `POST /api/projects`, JSON content-type + Origin check on mutations. Remaining: P6-6 (security headers) | **M** | Blast radius is the whole host filesystem plus the ability to rewrite a project's policy file. Likelihood is “always” in the documented Docker deployment. This is the only finding where an attacker can make the security gate lie *permanently and quietly*. |
+| 1 | **Authenticate and constrain the dashboard API** — P4-1/P4-2 **done**: loopback by default, `SHIPCHECK_TOKEN` mandatory for any non-loopback bind and checked on every route except `/api/health`, `realpath` containment on `POST /api/projects`, JSON content-type + Origin check on mutations. and P6-6 **done** (CSP, `X-Frame-Options`, `nosniff` and `Referrer-Policy` on every response) | **M** | Blast radius is the whole host filesystem plus the ability to rewrite a project's policy file. Likelihood is “always” in the documented Docker deployment. This is the only finding where an attacker can make the security gate lie *permanently and quietly*. |
 | 2 | **Make the server crash-proof and the verdict fail-closed** — P2-1 **done** (URL parsing moved inside the `try`, `clientError` handler, caught handler promise) and P2-2 **done** (async proof children, serialised scans). Remaining: compute `blocking` from all findings (P6-7); surface truncation and skipped-file counts as a scanner `error` (P3) | **S** | Both are small diffs with enormous downside. The one-request DoS was trivially reproducible and is now closed; a SHIP verdict that hides findings the operator asked to block destroys the product's only reason to exist. Likelihood: certain, not hypothetical. |
 | 3 | **Stop executing repo-derived code with the CI environment** — scrub `env` for the proof child, run proofs in a child with a bounded env, or gate proofs off by default for untrusted sources; remove the “safe to run, imports nothing” claim in `src/prove.ts:13` (P6-3) | **M** | Requires a malicious repository, which is precisely the input a PR security gate accepts. `vm` is documented as not a security boundary and `env: {...process.env}` hands the child every secret the runner holds. Blast radius is CI credentials; likelihood is low but the class of attacker is exactly the one being scanned for. |
 | 4 | **Stop calling format matches “proven”, and make ignore/config parsing strict** — all three **done**: P3-2/P3-3 (artifact validation, config problems now named on stderr), P6-4 (`proven` now requires an executed proof, and the label says so) | **S** | These three are the trust contract a reviewer reads. A `proven` label that means “a regex matched” trains reviewers to distrust the tool; a silently-reverted policy file means the gate is not configured the way the team thinks. Cheap to fix, high reputational cost to leave. |
@@ -704,6 +707,8 @@ Severity distribution read: one Critical, three Highs, but the Highs are concent
 | Repo-chosen OSV endpoint (after fix) | scan a trap-declared `osvApiUrl`, then the same repo with `SHIPCHECK_OSV_URL` | 0 requests to the trap + one named warning, then 1 request and SHIP |
 | Bad OSV override (after fix) | `SHIPCHECK_OSV_URL=ftp://mirror.internal scan .` | exit 2, `must be an http(s) URL, got "ftp://mirror.internal"` |
 | Test suite (after Phase 6 P6-5) | `npm test` | 24 tests, 24 pass (~6.1 s) — repo-endpoint and env-URL tests added |
+| Security headers (after fix) | `curl -D -` to `/` (static), `/api/projects` (401) and `/?token=…` (302) | all three carry `x-frame-options: DENY`, the CSP with `frame-ancestors 'none'` and `style-src 'self' 'unsafe-inline'`, `nosniff` and `no-referrer` |
+| Test suite (after Phase 6 P6-6) | `npm test` | 24 tests, 24 pass (~5.9 s) — header assertions added to the dashboard test |
 | Self-scan after the status fix | `scan . --json`, `report . --check` | SHIP, 0 blocking, score 90, 5 findings, 0 proven; committed `SECURITY.md` still matches after metadata masking |
 | Boolean flags | `serve --help --rescan`, `serve --host 0.0.0.0 --allow-remote` | both parse; neither is treated as a value flag |
 | `secretFiles` usage | grep across `src/` | declared and parsed, never consumed |

@@ -50,9 +50,27 @@ function webRoot(options: ServerOptions): string {
   return path.resolve(here, '../../web');
 }
 
+/**
+ * Every response carries these. The dashboard can accept a risk with one click,
+ * so framing it would let another page supply the click; the CSP is also the
+ * backstop for any future `innerHTML` mistake in `web/app.js`. Inline *style
+ * attributes* are used throughout that file, hence `'unsafe-inline'` for styles
+ * only — there are no inline scripts, so `script-src` stays `'self'`.
+ */
+const SECURITY_HEADERS: Record<string, string> = {
+  'x-frame-options': 'DENY',
+  'content-security-policy':
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; " +
+    "object-src 'none'; base-uri 'none'; form-action 'self'",
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+};
+
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'content-length': Buffer.byteLength(payload),
@@ -231,6 +249,7 @@ async function serveStatic(root: string, pathname: string, res: http.ServerRespo
   if (!stat || !stat.isFile()) return false;
   const data = await fs.readFile(filePath);
   res.writeHead(200, {
+    ...SECURITY_HEADERS,
     'content-type': CONTENT_TYPES[path.extname(filePath)] ?? 'application/octet-stream',
     'cache-control': relative === 'index.html' ? 'no-store' : 'public, max-age=300',
     'content-length': data.length,
@@ -295,6 +314,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
           const cleared = new URL(url.href);
           cleared.searchParams.delete('token');
           res.writeHead(302, {
+            ...SECURITY_HEADERS,
             location: `${cleared.pathname}${cleared.search}`,
             'set-cookie': `${TOKEN_COOKIE}=${encodeURIComponent(options.token)}; Path=/; HttpOnly; SameSite=Strict`,
             'cache-control': 'no-store',

@@ -352,9 +352,26 @@ test('dashboard API serves projects, findings and the static app', async () => {
     const summary = (await (await fetch(`${running.url}/api/summary`)).json()) as { blocking: number };
     assert.ok(summary.blocking > 0);
 
-    const html = await (await fetch(`${running.url}/`)).text();
+    const page = await fetch(`${running.url}/`);
+    const html = await page.text();
     assert.match(html, /shipcheck/);
     assert.match(html, /app\.js/);
+
+    // A frameable dashboard could have its "accept this risk" button clicked
+    // by another page, so these headers are part of the security contract.
+    assert.equal(page.headers.get('x-frame-options'), 'DENY');
+    const csp = page.headers.get('content-security-policy') ?? '';
+    assert.match(csp, /default-src 'self'/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.match(csp, /script-src 'self'/);
+    assert.match(csp, /style-src 'self' 'unsafe-inline'/, 'inline style attributes in app.js must keep working');
+    assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(
+      (await fetch(`${running.url}/api/projects`)).headers.get('x-frame-options'),
+      'DENY',
+      'JSON responses carry the same headers',
+    );
 
     const health = await fetch(`${running.url}/api/health`);
     assert.equal(health.status, 200);
