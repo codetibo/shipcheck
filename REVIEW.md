@@ -550,7 +550,7 @@ Fix applied: `OsvVuln`, `OsvEvent` and `Ecosystem` are exported from `src/scan/s
 ```
 
 ```
-[Low] No type-level tests for the exported surface
+[Low] No type-level tests for the exported surface (closed after this review — not applicable)
 File: n/a (no `tsd`/`expect-type`/`@ts-expect-error` assertions)
 Category: Testing
 Status: CLOSED — not applicable after the P1-3 decision (see note)
